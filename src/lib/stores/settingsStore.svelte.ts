@@ -36,8 +36,9 @@ const DEFAULT_SETTINGS: Settings = {
   showDebugOnStartup: false,
   stableCustomVoiceLeadIn: true,
   stableVoiceDesignLeadIn: true,
-  // Audio settings
-  exportFolder: "~/Documents/PrivateVoice",
+  // Audio settings. "" means the user's Documents folder. The old default,
+  // "~/Documents/PrivateVoice", was never expanded and is read as "" too.
+  exportFolder: "",
   exportFormat: "wav",
   wavSampleRate: null,
   wavBitDepth: 16,

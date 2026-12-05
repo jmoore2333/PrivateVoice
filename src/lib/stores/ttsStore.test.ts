@@ -1,52 +1,29 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
-// Mock ttsClient before importing the store (must be hoisted)
-vi.mock("$lib/api/ttsClient", () => {
-  // Hoisted above imports, so these are redefined rather than imported. They
-  // must behave like the real ones: ttsStore branches on them, and a closed
-  // factory that omitted them would make every error-path test throw.
-  class GenerationCancelledError extends Error {
-    constructor(message = "Generation cancelled") {
-      super(message);
-      this.name = "GenerationCancelledError";
-    }
-  }
-  class GenerationTimeoutError extends Error {
-    readonly timeoutMs: number;
-    constructor(timeoutMs: number) {
-      super(`Generation timed out after ${Math.round(timeoutMs / 60000)} minutes`);
-      this.name = "GenerationTimeoutError";
-      this.timeoutMs = timeoutMs;
-    }
-  }
+// Mock ttsClient before importing the store (must be hoisted). The real error
+// classes, isCancellation and downloadByteCounts are kept: ttsStore branches
+// on them, and re-implementations could drift from production.
+vi.mock("$lib/api/ttsClient", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("$lib/api/ttsClient")>();
   return {
+    ...actual,
     ttsClient: {
       health: vi.fn(),
       getModelStatus: vi.fn(),
       loadModel: vi.fn(),
+      getDownloadProgress: vi.fn(),
       generateCustomVoice: vi.fn(),
       generateVoiceClone: vi.fn(),
       generateVoiceDesign: vi.fn(),
       abortGeneration: vi.fn(),
+      cancelGeneration: vi.fn(() => Promise.resolve()),
     },
-    GenerationCancelledError,
-    GenerationTimeoutError,
-    isCancellation: (e: unknown) =>
-      e instanceof GenerationCancelledError ||
-      (e instanceof DOMException && e.name === "AbortError"),
-    SINGLE_GENERATION_TIMEOUT_MS: 30 * 60 * 1000,
-    PRESET_SPEAKERS: [
-      "aiden",
-      "dylan",
-      "eric",
-      "ono_anna",
-      "ryan",
-      "serena",
-      "sohee",
-      "uncle_fu",
-      "vivian",
-    ] as const,
   };
+});
+
+vi.mock("$lib/utils/exportFile", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("$lib/utils/exportFile")>();
+  return { ...actual, saveBlobAs: vi.fn() };
 });
 
 // Import after mock setup
@@ -947,9 +924,245 @@ describe("ttsStore", () => {
   // abortGeneration()
   // ==========================================================================
   describe("abortGeneration()", () => {
-    it("calls ttsClient.abortGeneration", () => {
-      ttsStore.abortGeneration();
-      expect(ttsClient.abortGeneration).toHaveBeenCalled();
+    async function connectWith(modelId: string) {
+      vi.mocked(ttsClient.health).mockResolvedValue({ status: "ok", version: "1.0" });
+      vi.mocked(ttsClient.getModelStatus).mockResolvedValue({
+        loaded: true,
+        model_id: modelId,
+        device: "mps",
+        memory: { device: "mps", total_gb: 16, available_gb: 8 },
+      });
+      await ttsStore.checkServerHealth();
+    }
+
+    afterEach(() => {
+      vi.useRealTimers();
     });
+
+    it("does nothing when no generation is running", () => {
+      ttsStore.abortGeneration();
+      expect(ttsClient.cancelGeneration).not.toHaveBeenCalled();
+      expect(ttsClient.abortGeneration).not.toHaveBeenCalled();
+    });
+
+    it("asks the engine to stop and waits for it, showing Stopping", async () => {
+      const { GenerationCancelledError } = await import("$lib/api/ttsClient");
+      await connectWith("0.6b");
+      let rejectRequest!: (e: unknown) => void;
+      vi.mocked(ttsClient.generateCustomVoice).mockImplementation(
+        () => new Promise((_resolve, reject) => { rejectRequest = reject; })
+      );
+
+      ttsStore.setText("Hello");
+      const running = ttsStore.generate();
+      ttsStore.abortGeneration();
+
+      expect(ttsClient.cancelGeneration).toHaveBeenCalledTimes(1);
+      expect(ttsStore.state.isCancelling).toBe(true);
+      expect(ttsStore.state.isGenerating).toBe(true);
+      // The engine has not answered yet, so the request is still open.
+      expect(ttsClient.abortGeneration).not.toHaveBeenCalled();
+
+      // The engine stops and answers 499, which the client maps to a cancellation.
+      rejectRequest(new GenerationCancelledError());
+      await running;
+
+      expect(ttsStore.state.isGenerating).toBe(false);
+      expect(ttsStore.state.isCancelling).toBe(false);
+      expect(ttsStore.state.error).toBeNull();
+    });
+
+    it("stops waiting on its own if the engine does not answer in time", async () => {
+      vi.useFakeTimers();
+      const { GenerationCancelledError } = await import("$lib/api/ttsClient");
+      const { CANCEL_GRACE_MS } = await import("./ttsStore.svelte");
+      await connectWith("0.6b");
+      let rejectRequest!: (e: unknown) => void;
+      vi.mocked(ttsClient.generateCustomVoice).mockImplementation(
+        () => new Promise((_resolve, reject) => { rejectRequest = reject; })
+      );
+      vi.mocked(ttsClient.abortGeneration).mockImplementation(() => {
+        rejectRequest(new GenerationCancelledError());
+      });
+
+      ttsStore.setText("Hello");
+      const running = ttsStore.generate();
+      ttsStore.abortGeneration();
+
+      await vi.advanceTimersByTimeAsync(CANCEL_GRACE_MS + 10);
+      await running;
+
+      expect(ttsClient.abortGeneration).toHaveBeenCalledTimes(1);
+      expect(ttsStore.state.isGenerating).toBe(false);
+      expect(ttsStore.state.error).toBeNull();
+    });
+
+    it("discards a take that finishes after Cancel was pressed", async () => {
+      await connectWith("0.6b");
+      let resolveRequest!: (b: Blob) => void;
+      vi.mocked(ttsClient.generateCustomVoice).mockImplementation(
+        () => new Promise((resolve) => { resolveRequest = resolve; })
+      );
+
+      ttsStore.setText("Hello");
+      const running = ttsStore.generate();
+      ttsStore.abortGeneration();
+      resolveRequest(new Blob(["late"], { type: "audio/wav" }));
+      await running;
+
+      expect(ttsStore.state.audioBlob).toBeNull();
+      expect(ttsStore.state.audioUrl).toBeNull();
+      expect(ttsStore.state.error).toBeNull();
+    });
+  });
+
+  // ==========================================================================
+  // loadModel(): one at a time, with download progress
+  // ==========================================================================
+  describe("loadModel() coordination", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("joins an in-flight load instead of starting a second one", async () => {
+      let resolveLoad!: () => void;
+      vi.mocked(ttsClient.loadModel).mockImplementation(
+        () => new Promise<void>((resolve) => { resolveLoad = resolve; })
+      );
+      vi.mocked(ttsClient.getModelStatus).mockResolvedValue({
+        loaded: true,
+        model_id: "1.7b",
+        device: "mps",
+        memory: { device: "mps", total_gb: 16, available_gb: 8 },
+      });
+
+      const first = ttsStore.loadModel("1.7b");
+      const second = ttsStore.loadModel("0.6b");
+      expect(ttsStore.state.loadingModelId).toBe("1.7b");
+
+      resolveLoad();
+      await Promise.all([first, second]);
+
+      expect(ttsClient.loadModel).toHaveBeenCalledTimes(1);
+      expect(ttsClient.loadModel).toHaveBeenCalledWith("1.7b");
+      expect(ttsStore.state.isLoadingModel).toBe(false);
+    });
+
+    it("exposes download progress while the model loads, in bytes when the server knows them", async () => {
+      vi.useFakeTimers();
+      const { MODEL_DOWNLOAD_POLL_MS } = await import("./ttsStore.svelte");
+      let resolveLoad!: () => void;
+      vi.mocked(ttsClient.loadModel).mockImplementation(
+        () => new Promise<void>((resolve) => { resolveLoad = resolve; })
+      );
+      vi.mocked(ttsClient.getModelStatus).mockResolvedValue({
+        loaded: true,
+        model_id: "1.7b",
+        device: "mps",
+        memory: { device: "mps", total_gb: 16, available_gb: 8 },
+      });
+      vi.mocked(ttsClient.getDownloadProgress).mockResolvedValue({
+        status: "downloading",
+        file_name: "model.safetensors",
+        bytes_downloaded: 1,
+        bytes_total: 3, // a file count from the tqdm hook
+        speed_mbps: 12.5,
+        eta: 40,
+        downloaded_bytes: 1_000_000_000,
+        total_bytes: 3_400_000_000,
+      });
+
+      const loading = ttsStore.loadModel("1.7b");
+      expect(ttsStore.state.modelDownload).toBeNull();
+
+      await vi.advanceTimersByTimeAsync(MODEL_DOWNLOAD_POLL_MS + 1);
+      expect(ttsStore.state.modelDownload).toMatchObject({
+        status: "downloading",
+        fileName: "model.safetensors",
+        bytesDownloaded: 1_000_000_000,
+        bytesTotal: 3_400_000_000,
+      });
+
+      resolveLoad();
+      await loading;
+      const pollsAtFinish = vi.mocked(ttsClient.getDownloadProgress).mock.calls.length;
+      await vi.advanceTimersByTimeAsync(MODEL_DOWNLOAD_POLL_MS * 4);
+
+      // Polling stops with the load, and the progress is cleared.
+      expect(vi.mocked(ttsClient.getDownloadProgress).mock.calls.length).toBe(pollsAtFinish);
+      expect(ttsStore.state.modelDownload).toBeNull();
+    });
+
+    it("shows the server's reason when a model switch is refused", async () => {
+      vi.mocked(ttsClient.loadModel).mockRejectedValue(
+        new Error("A batch is running. Wait for it to finish before switching models.")
+      );
+      vi.mocked(ttsClient.getModelStatus).mockResolvedValue({
+        loaded: true,
+        model_id: "0.6b",
+        device: "mps",
+        memory: { device: "mps", total_gb: 16, available_gb: 8 },
+      });
+
+      await ttsStore.loadModel("1.7b");
+
+      expect(ttsStore.state.error).toMatch(/batch is running/);
+      // The refused switch did not change what is loaded.
+      expect(ttsStore.state.modelId).toBe("0.6b");
+    });
+  });
+
+  // ==========================================================================
+  // downloadAudio(): export errors are shown, never swallowed
+  // ==========================================================================
+  describe("downloadAudio()", () => {
+    async function generateOnce() {
+      vi.mocked(ttsClient.health).mockResolvedValue({ status: "ok", version: "1.0" });
+      vi.mocked(ttsClient.getModelStatus).mockResolvedValue({
+        loaded: true,
+        model_id: "0.6b",
+        device: "mps",
+        memory: { device: "mps", total_gb: 16, available_gb: 8 },
+      });
+      await ttsStore.checkServerHealth();
+      vi.mocked(ttsClient.generateCustomVoice).mockResolvedValue(
+        new Blob(["audio"], { type: "audio/mpeg" })
+      );
+      ttsStore.setText("Hello");
+      await ttsStore.generate();
+    }
+
+    it("reports a failed write in the error banner", async () => {
+      const { saveBlobAs } = await import("$lib/utils/exportFile");
+      await generateOnce();
+      vi.mocked(saveBlobAs).mockRejectedValue(new Error("Permission denied"));
+
+      expect(await ttsStore.downloadAudio()).toBe("failed");
+      expect(ttsStore.state.error).toBe("Export failed: Permission denied");
+    });
+
+    it("names the file after the format the audio is actually in", async () => {
+      const { saveBlobAs } = await import("$lib/utils/exportFile");
+      await generateOnce();
+      vi.mocked(saveBlobAs).mockResolvedValue("saved");
+
+      expect(await ttsStore.downloadAudio()).toBe("saved");
+      const [, filename, filter] = vi.mocked(saveBlobAs).mock.calls[0];
+      expect(filename).toMatch(/^PrivateVoice_CustomVoice_\d{4}-\d{2}-\d{2}_\d{6}\.mp3$/);
+      expect(filter.extensions).toEqual(["mp3"]);
+    });
+  });
+});
+
+describe("ttsStore initial speaker", () => {
+  it("starts with the Default Speaker chosen in Settings", async () => {
+    localStorage.setItem(
+      "privatevoice-settings",
+      JSON.stringify({ defaultSpeaker: "serena", hasCompletedOnboarding: true })
+    );
+    vi.resetModules();
+    const { ttsStore: fresh } = await import("./ttsStore.svelte");
+    expect(fresh.state.speaker).toBe("serena");
+    localStorage.removeItem("privatevoice-settings");
   });
 });

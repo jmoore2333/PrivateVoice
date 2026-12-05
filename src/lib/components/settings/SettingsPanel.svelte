@@ -13,6 +13,7 @@
   } from "$lib/api/ttsClient";
   import { MODEL_OPTIONS } from "$lib/stores/ttsStore.svelte";
   import { debugStore } from "$lib/stores/debugStore.svelte";
+  import { isDefaultExportFolder } from "$lib/utils/exportFile";
 
   // Whisper state
   let whisperStatus = $state<WhisperStatus | null>(null);
@@ -400,9 +401,19 @@
             </div>
             <div class="flex items-center gap-2">
               <div class="flex-1 p-3 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-default)] min-w-0">
-                <span class="text-sm text-[var(--color-text-muted)] font-mono truncate block">
-                  {settingsStore.state.exportFolder}
-                </span>
+                {#if isDefaultExportFolder(settingsStore.state.exportFolder)}
+                  <span class="text-sm text-[var(--color-text-muted)] truncate block" data-testid="export-folder">
+                    Documents (default)
+                  </span>
+                {:else}
+                  <span
+                    class="text-sm text-[var(--color-text-muted)] font-mono truncate block"
+                    title={settingsStore.state.exportFolder}
+                    data-testid="export-folder"
+                  >
+                    {settingsStore.state.exportFolder}
+                  </span>
+                {/if}
               </div>
               <button
                 onclick={browseExportFolder}
@@ -415,6 +426,17 @@
                 Browse
               </button>
             </div>
+            {#if !isDefaultExportFolder(settingsStore.state.exportFolder)}
+              <button
+                class="self-start text-xs text-[var(--color-accent)] hover:underline"
+                onclick={() => settingsStore.updateSetting("exportFolder", "")}
+              >
+                Use Documents
+              </button>
+            {/if}
+            <p class="text-xs text-[var(--color-text-muted)]">
+              Where the save dialog opens. You choose the final location each time.
+            </p>
           </div>
 
           <StudioSelect
