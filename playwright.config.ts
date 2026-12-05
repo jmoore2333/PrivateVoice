@@ -1,6 +1,14 @@
 import { defineConfig, devices } from '@playwright/test';
 
 /**
+ * Dev-server port. 1420 is what Tauri expects, so it stays the default.
+ * PLAYWRIGHT_PORT lets a second checkout run its own suite without reusing
+ * (and silently testing) another checkout's dev server on 1420.
+ */
+const PORT = Number(process.env.PLAYWRIGHT_PORT ?? 1420);
+const BASE_URL = `http://localhost:${PORT}`;
+
+/**
  * Playwright configuration for PrivateVoice E2E tests.
  * @see https://playwright.dev/docs/test-configuration
  */
@@ -25,7 +33,7 @@ export default defineConfig({
   /* Shared settings for all the projects below */
   use: {
     /* Base URL to use in actions like `await page.goto('/')` */
-    baseURL: 'http://localhost:1420',
+    baseURL: BASE_URL,
 
     /* Collect trace when retrying the failed test */
     trace: 'on-first-retry',
@@ -41,8 +49,8 @@ export default defineConfig({
 
   /* Run your local dev server before starting the tests */
   webServer: {
-    command: 'pnpm dev',
-    url: 'http://localhost:1420',
+    command: PORT === 1420 ? 'pnpm dev' : `pnpm dev --port ${PORT}`,
+    url: BASE_URL,
     reuseExistingServer: !process.env.CI,
     timeout: 120 * 1000,
   },

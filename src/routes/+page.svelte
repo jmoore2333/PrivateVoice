@@ -9,7 +9,7 @@
   import { debugStore } from "$lib/stores/debugStore.svelte";
   import { settingsStore } from "$lib/stores/settingsStore.svelte";
   import { libraryStore } from "$lib/stores/libraryStore.svelte";
-  import { batchStore } from "$lib/stores/batchStore.svelte";
+  import { batchStore, buildBatchItems } from "$lib/stores/batchStore.svelte";
   import { ttsClient, PRESET_SPEAKERS, type BatchRequest, type Speaker, type SystemInfo } from "$lib/api/ttsClient";
 
   // Layout components
@@ -760,7 +760,7 @@
   }
 
   function handleBatchFilenameChange(id: string, value: string) {
-    batchStore.updateOutputFilename(id, value);
+    batchStore.updateOutputName(id, value);
   }
 
   async function encodeFileToBase64(file: File): Promise<string> {
@@ -797,10 +797,8 @@
       seed: localSeed,
       sample_rate: format === "wav" ? settingsStore.state.wavSampleRate : null,
       bit_depth: format === "wav" ? settingsStore.state.wavBitDepth : 16,
-      items: batchState.files.map((file) => ({
-        text: file.text,
-        output_filename: file.outputFilename,
-      })),
+      // Unique, Unicode-safe names with the extension of the format in use now.
+      items: buildBatchItems(batchState.files, format),
     };
 
     if (ttsState.mode === "custom-voice") {
@@ -836,6 +834,20 @@
     batchStore.cancelBatch();
   }
 
+  // Native drag and drop is off for this window (dragDropEnabled: false in
+  // tauri.conf.json), so the batch drop zone gets HTML5 drop events. A file
+  // dropped anywhere else would then navigate the whole webview to that file,
+  // so refuse drops outside the zone. The zone handles its own events first.
+  function refuseStrayDragOver(event: DragEvent) {
+    if (event.defaultPrevented) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "none";
+  }
+
+  function refuseStrayDrop(event: DragEvent) {
+    event.preventDefault();
+  }
+
   function handleBatchModeToggle() {
     if (!batchModeEnabled) {
       batchMode = false;
@@ -849,6 +861,8 @@
     ttsStore.loadModel(selectedModel);
   }
 </script>
+
+<svelte:window ondragover={refuseStrayDragOver} ondrop={refuseStrayDrop} />
 
 <!-- Welcome/Onboarding -->
 {#if showOnboarding}
@@ -1058,9 +1072,11 @@
             progress={batchState.progress}
             resultsCount={batchState.results.length}
             error={batchState.error}
+            format={settingsStore.state.exportFormat || 'wav'}
             onAddFiles={handleBatchFilesAdded}
             onRemoveFile={handleBatchFileRemove}
-            onOutputFilenameChange={handleBatchFilenameChange}
+            onOutputNameChange={handleBatchFilenameChange}
+            onOutputNameCommit={(id) => batchStore.commitOutputName(id)}
             onStart={handleStartBatch}
             onCancel={handleCancelBatch}
             onDownload={() => batchStore.downloadResults()}

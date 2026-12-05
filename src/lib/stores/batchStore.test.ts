@@ -20,6 +20,11 @@ vi.mock('$lib/api/ttsClient', () => {
   };
 });
 
+vi.mock('$lib/utils/exportFile', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('$lib/utils/exportFile')>();
+  return { ...actual, saveBlobAs: vi.fn() };
+});
+
 const REQUEST = {
   mode: 'voice-clone' as const,
   items: [{ text: 'one', output_filename: 'one.wav' }],
@@ -264,5 +269,111 @@ describe('batch file pre-flight (issue #13)', () => {
 
     expect(batchStore.state.files.map((f) => f.name)).toEqual(['good.txt']);
     expect(batchStore.state.error).toMatch(/empty/i);
+  });
+});
+
+describe('batch output names (Unicode-safe, unique, format-aware)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.resetModules();
+  });
+
+  it('keeps non-Latin names instead of collapsing them all to one entry', async () => {
+    const { batchStore, buildBatchItems } = await import('./batchStore.svelte');
+    await batchStore.addFiles([
+      makeTextFile('第一章.txt', 'one'),
+      makeTextFile('第二章.txt', 'two'),
+      makeTextFile('Глава 3.txt', 'three'),
+      makeTextFile('Résumé intro.txt', 'four'),
+    ]);
+
+    const names = buildBatchItems(batchStore.state.files, 'wav').map((i) => i.output_filename);
+    expect(names).toEqual(['第一章.wav', '第二章.wav', 'Глава 3.wav', 'Résumé intro.wav']);
+  });
+
+  it('uses the export format in use when the batch starts (no more .wav.mp3)', async () => {
+    const { batchStore, buildBatchItems } = await import('./batchStore.svelte');
+    await batchStore.addFiles([makeTextFile('chapter1.txt', 'text')]);
+
+    expect(buildBatchItems(batchStore.state.files, 'mp3')[0].output_filename).toBe('chapter1.mp3');
+    expect(buildBatchItems(batchStore.state.files, 'wav')[0].output_filename).toBe('chapter1.wav');
+  });
+
+  it('de-duplicates case-insensitively with " (2)" suffixes', async () => {
+    const { batchStore, buildBatchItems } = await import('./batchStore.svelte');
+    await batchStore.addFiles([
+      makeTextFile('intro.txt', 'a'),
+      makeTextFile('Intro.md', 'b'),
+      makeTextFile('intro.txt', 'c'),
+    ]);
+
+    const names = buildBatchItems(batchStore.state.files, 'wav').map((i) => i.output_filename);
+    expect(names).toEqual(['intro.wav', 'Intro (2).wav', 'intro (3).wav']);
+  });
+
+  it('NFC-normalises decomposed names so equal-looking names collide and dedupe', async () => {
+    const { dedupeOutputNames } = await import('./batchStore.svelte');
+    const decomposed = 'Cafe\u0301';
+    const composed = 'Caf\u00e9';
+    expect(dedupeOutputNames([decomposed, composed])).toEqual([composed, `${composed} (2)`]);
+  });
+
+  it('strips path separators and characters Windows forbids, and guards reserved names', async () => {
+    const { sanitizeOutputStem, dedupeOutputNames } = await import('./batchStore.svelte');
+    expect(sanitizeOutputStem('../../etc/evil')).toBe('_.._etc_evil');
+    expect(sanitizeOutputStem('..\\..\\win')).toBe('_.._win');
+    expect(sanitizeOutputStem('a:b*c?d"e<f>g|h')).toBe('a_b_c_d_e_f_g_h');
+    expect(sanitizeOutputStem('trailing. . ')).toBe('trailing');
+    expect(sanitizeOutputStem('CON')).toBe('_CON');
+    expect(sanitizeOutputStem('lpt1.notes')).toBe('_lpt1.notes');
+    expect(dedupeOutputNames(['', '...'])).toEqual(['item_1', 'item_2']);
+  });
+
+  it('cleans an edited name on commit and keeps it unique', async () => {
+    const { batchStore, buildBatchItems } = await import('./batchStore.svelte');
+    await batchStore.addFiles([makeTextFile('one.txt', 'a'), makeTextFile('two.txt', 'b')]);
+    const second = batchStore.state.files[1];
+
+    batchStore.updateOutputName(second.id, 'ONE.mp3');
+    // Typing is stored as typed...
+    expect(batchStore.state.files[1].outputName).toBe('ONE.mp3');
+    batchStore.commitOutputName(second.id);
+    // ...and cleaned up when the field is left.
+    expect(batchStore.state.files[1].outputName).toBe('ONE (2)');
+    expect(buildBatchItems(batchStore.state.files, 'wav')[1].output_filename).toBe('ONE (2).wav');
+  });
+
+  it('skips dropped files that are not text and names them', async () => {
+    const { batchStore } = await import('./batchStore.svelte');
+    const pdf = new File(['%PDF'], 'scan.pdf', { type: 'application/pdf' });
+    Object.defineProperty(pdf, 'text', { value: async () => '%PDF' });
+
+    await batchStore.addFiles([makeTextFile('ok.txt', 'fine'), pdf]);
+
+    expect(batchStore.state.files.map((f) => f.name)).toEqual(['ok.txt']);
+    expect(batchStore.state.error).toContain('scan.pdf');
+  });
+});
+
+describe('batch ZIP export', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.resetModules();
+  });
+
+  it('shows a failed save instead of falling back to a browser download', async () => {
+    const batchStore = await queueOneFile();
+    const { ttsClient } = await import('$lib/api/ttsClient');
+    const { saveBlobAs } = await import('$lib/utils/exportFile');
+    vi.mocked(ttsClient.getBatchProgress).mockResolvedValue(idleProgress({ completed: 1, status: 'completed' }));
+    vi.mocked(ttsClient.generateBatch).mockResolvedValue(new Blob(['zip'], { type: 'application/zip' }));
+    await batchStore.startBatch(REQUEST);
+
+    vi.mocked(saveBlobAs).mockRejectedValue(new Error('Read-only file system'));
+    await batchStore.downloadResults();
+
+    expect(batchStore.state.error).toBe('Saving the ZIP failed: Read-only file system');
+    const [, filename] = vi.mocked(saveBlobAs).mock.calls[0];
+    expect(filename).toMatch(/^PrivateVoice_Batch_\d{4}-\d{2}-\d{2}_\d{6}\.zip$/);
   });
 });

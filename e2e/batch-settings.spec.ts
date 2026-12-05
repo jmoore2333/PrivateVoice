@@ -132,8 +132,25 @@ test.describe('Batch file pre-flight (issue #13)', () => {
 
     await expect(page.getByText('No files queued.')).toHaveCount(0);
     await expect(page.getByText('fine.txt')).toBeVisible();
-    // The queue row carries an editable output filename derived from the input.
-    await expect(page.locator('input[type="text"]').first()).toHaveValue('fine.wav');
+    // The queue row carries an editable output name derived from the input;
+    // the extension follows the export format and is shown, not typed.
+    await expect(page.getByLabel('Output file name for fine.txt')).toHaveValue('fine');
+    await expect(page.getByText('.wav', { exact: true })).toBeVisible();
+  });
+
+  test('non-Latin file names keep their own output names', async ({ page }) => {
+    await setupMocks(page);
+    await setupWithBatchEnabled(page);
+    await openApp(page);
+    await toggleBatchMode(page);
+
+    await page.locator('input[type="file"][accept*=".txt"]').setInputFiles([
+      { name: '第一章.txt', mimeType: 'text/plain', buffer: Buffer.from('一') },
+      { name: '第二章.txt', mimeType: 'text/plain', buffer: Buffer.from('二') },
+    ]);
+
+    await expect(page.getByLabel('Output file name for 第一章.txt')).toHaveValue('第一章');
+    await expect(page.getByLabel('Output file name for 第二章.txt')).toHaveValue('第二章');
   });
 });
 
