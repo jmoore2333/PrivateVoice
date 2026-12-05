@@ -81,6 +81,16 @@ models/
 *.wav
 *.mp3
 
+# Local tool artifacts that must never be committed
+telemetry-id
+.playwright-mcp/
+*.tsbuildinfo
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
 # Temporary
 tmp/
 temp/
