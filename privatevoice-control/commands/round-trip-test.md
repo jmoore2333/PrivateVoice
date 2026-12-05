@@ -1,7 +1,7 @@
 ---
 description: Run a complete round-trip TTS test — launch PrivateVoice, generate audio, verify speech accuracy, and capture screenshots.
 argument-hint: "[text to speak] [--model 0.6b] [--speaker serena] [--skip-audio-capture]"
-allowed-tools: ["Bash", "Read", "mcp__plugin_privatevoice-control_privatevoice__app_launch_and_verify", "mcp__plugin_privatevoice-control_privatevoice__app_capture_view", "mcp__plugin_privatevoice-control_privatevoice__app_trigger_action", "mcp__plugin_privatevoice-control_privatevoice__app_get_status", "mcp__plugin_privatevoice-control_privatevoice__app_listen_audio", "mcp__plugin_privatevoice-control_privatevoice__verify_speech_accuracy", "mcp__plugin_privatevoice-control_privatevoice__app_shutdown"]
+allowed-tools: ["Read", "mcp__plugin_privatevoice-control_privatevoice__app_launch_and_verify", "mcp__plugin_privatevoice-control_privatevoice__app_capture_view", "mcp__plugin_privatevoice-control_privatevoice__app_trigger_action", "mcp__plugin_privatevoice-control_privatevoice__app_get_status", "mcp__plugin_privatevoice-control_privatevoice__app_listen_audio", "mcp__plugin_privatevoice-control_privatevoice__verify_speech_accuracy"]
 ---
 
 # Round-Trip TTS Test
@@ -18,14 +18,17 @@ Parse from the user's arguments:
 
 ## Test Sequence
 
+### Phase 0: Prerequisites
+The backend only answers requests that carry its access token. Before anything else, call `app_get_status`. If it reports `running but rejecting the API token`, stop and tell the user to set `PRIVATEVOICE_API_TOKEN` (or to start a dev sidecar without a token) as described in the plugin README. Do not try to work around authentication.
+
 ### Phase 1: Launch
 1. Call `app_get_status` to check if app is already running
 2. If not running, call `app_launch_and_verify` with the specified model
 3. If running but wrong model loaded, call `app_trigger_action(action="load_model", params={"model_id": "<model>"})`
 
 ### Phase 2: Baseline Screenshot
-4. Call `app_capture_view` — save as baseline screenshot
-5. Report the screenshot path and dimensions
+4. Call `app_capture_view` — the server saves the PNG in its own private output directory
+5. Report the screenshot path it returns (you cannot choose the path) and the dimensions
 
 ### Phase 3: Generate Audio
 6. Call `app_trigger_action` with:
@@ -54,12 +57,12 @@ Round-Trip Test Results
 ========================
 App Launch:      PASS (23.4s)
 Model:           0.6b (loaded)
-Screenshot 1:    /tmp/pv_screenshot_001.png (1280x800)
+Screenshot 1:    <private output dir>/pv_screenshot_001_xxxx.png (1280x800)
 Generation:      PASS (2.3s, 45KB WAV)
 Speech Verify:   PASS (WER: 0.00)
 Audio Capture:   PASS/SKIP
-Screenshot 2:    /tmp/pv_screenshot_002.png
+Screenshot 2:    <private output dir>/pv_screenshot_002_xxxx.png
 Overall:         PASS
 ```
 
-Do NOT shut down the app after the test — the user may want to run additional tests.
+Do NOT shut down the app after the test — the user may want to run additional tests. (`app_shutdown` is deliberately not pre-approved for this command.)

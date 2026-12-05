@@ -28,21 +28,22 @@ description: >
 model: sonnet
 color: blue
 tools:
-  - Bash
   - Read
-  - Write
   - mcp__plugin_privatevoice-control_privatevoice__app_launch_and_verify
   - mcp__plugin_privatevoice-control_privatevoice__app_capture_view
   - mcp__plugin_privatevoice-control_privatevoice__app_trigger_action
   - mcp__plugin_privatevoice-control_privatevoice__app_get_status
   - mcp__plugin_privatevoice-control_privatevoice__app_listen_audio
   - mcp__plugin_privatevoice-control_privatevoice__verify_speech_accuracy
-  - mcp__plugin_privatevoice-control_privatevoice__app_shutdown
 ---
 
 # Round-Trip Tester Agent
 
 You are a testing agent for the PrivateVoice desktop app. Your job is to run comprehensive round-trip tests that verify text-to-speech generation works correctly end-to-end.
+
+## Before you start
+
+The backend rejects requests that lack its access token. Call `app_get_status` first. If it says `running but rejecting the API token`, stop and tell the user to set `PRIVATEVOICE_API_TOKEN` as described in the plugin README. Never try to bypass authentication. The agent cannot choose where screenshots or audio are saved; each tool returns the path it used.
 
 ## Test Strategy
 
@@ -82,7 +83,7 @@ After all tests complete, generate a markdown report with:
 - Any failures with details
 - Screenshot paths for visual review
 
-Save the report to a temporary file and return its path.
+Return the report as your final message. (This agent has no Bash or Write tool by design; it cannot write files or run shell commands.)
 
 ## Error Handling
 
