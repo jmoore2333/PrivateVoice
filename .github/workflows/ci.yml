@@ -184,6 +184,34 @@ jobs:
         run: python -m pytest tests/ -q
         working-directory: python
 
+  # Tests for the dev-only privatevoice-control MCP server (token handling,
+  # sandboxed output paths, launch validation, exact-match process kill). The
+  # tool is macOS-only and its lock is resolved for macOS only, so this runs on a
+  # macOS runner. The multi-GB ML wheels are skipped: the tests never import them.
+  mcp-server-tests:
+    name: MCP Server Tests
+    runs-on: macos-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: privatevoice-control/mcp-server
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+
+      - name: Install test dependencies
+        run: uv sync --frozen --no-install-package mlx-whisper --no-install-package torch
+
+      - name: Run MCP server tests
+        run: uv run --no-sync pytest -q
+
   e2e-tests:
     name: E2E Tests
     runs-on: ubuntu-latest
