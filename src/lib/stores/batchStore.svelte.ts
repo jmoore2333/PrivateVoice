@@ -176,13 +176,13 @@ function createBatchStore() {
 
   function handleStall() {
     stalledOut = true;
-    // Abort FIRST. abortGeneration is local and synchronous, so it guarantees
+    // Abort FIRST. abortBatch is local and synchronous, so it guarantees
     // generateBatch rejects and the `finally` runs (clearing this interval).
     // Awaiting the network call first would mean a hung /cancel-generation
     // leaves the batch pending forever — the exact hang this watchdog exists
     // to end. The two are independent requests; cancelBatch is best-effort
     // courtesy so the server stops burning CPU (issue #13: 25 minutes of it).
-    ttsClient.abortGeneration();
+    ttsClient.abortBatch();
     void ttsClient.cancelBatch().catch(() => {
       // Best-effort — we are giving up either way.
     });
@@ -299,7 +299,7 @@ function createBatchStore() {
     } catch {
       // Best-effort cancellation request.
     }
-    ttsClient.abortGeneration();
+    ttsClient.abortBatch();
     state.progress = { ...state.progress, status: "cancelling" };
   }
 

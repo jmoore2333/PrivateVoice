@@ -13,6 +13,7 @@ vi.mock('$lib/api/ttsClient', () => {
       getBatchProgress: vi.fn(),
       cancelBatch: vi.fn(),
       abortGeneration: vi.fn(),
+      abortBatch: vi.fn(),
     },
     GenerationCancelledError,
     isCancellation: (e: unknown) => (e as Error)?.name === 'GenerationCancelledError',
@@ -28,14 +29,14 @@ function idleProgress(overrides = {}) {
   return { total: 1, completed: 0, current_item: 'one.wav', status: 'running', ...overrides };
 }
 
-/** Wire generateBatch to stay pending until abortGeneration rejects it, like a real fetch. */
+/** Wire generateBatch to stay pending until abortBatch rejects it, like a real fetch. */
 async function wireAbortableBatch() {
   const { ttsClient, GenerationCancelledError } = await import('$lib/api/ttsClient');
   let rejectBatch: (reason: unknown) => void = () => {};
   vi.mocked(ttsClient.generateBatch).mockImplementation(
     () => new Promise<Blob>((_resolve, reject) => { rejectBatch = reject; })
   );
-  vi.mocked(ttsClient.abortGeneration).mockImplementation(() => {
+  vi.mocked(ttsClient.abortBatch).mockImplementation(() => {
     rejectBatch(new GenerationCancelledError());
   });
   return ttsClient;
@@ -136,7 +137,7 @@ describe('batchStore error reporting (issue #13)', () => {
     expect(batchStore.state.isProcessing).toBe(true);
 
     // Settle the pending batch so the poll timer is cleared before the next test.
-    ttsClient.abortGeneration();
+    ttsClient.abortBatch();
     await running;
   });
 
