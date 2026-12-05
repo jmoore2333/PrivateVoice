@@ -407,7 +407,10 @@
       id: crypto.randomUUID(),
       type: isClone ? 'clone' : ttsState.mode === 'voice-design' ? 'design' : 'audio',
       name: ttsState.text.slice(0, 30) + (ttsState.text.length > 30 ? '...' : ''),
-      audioUrl: ttsState.audioUrl!,
+      // The library gives every entry its own object URL from the Blob passed
+      // alongside. Sharing the output player's URL broke every earlier Recent
+      // take as soon as the next generation revoked it.
+      audioUrl: '',
       createdAt: new Date(),
       metadata: {
         speaker: ttsState.speaker,
@@ -427,7 +430,7 @@
 
     // Add to recent library if successful
     if (ttsState.audioBlob && ttsState.audioUrl) {
-      libraryStore.addToRecent(buildLibraryItem());
+      libraryStore.addToRecent(buildLibraryItem(), ttsState.audioBlob);
     }
   }
 
@@ -488,7 +491,10 @@
   async function commitRename() {
     if (!renameTarget) return;
     const name = renameTarget.name.trim();
-    if (name) await libraryStore.updateItem(renameTarget.id, { name });
+    if (name) {
+      const result = await libraryStore.updateItem(renameTarget.id, { name });
+      if (!result.ok) showSaveNotification(`Rename failed: ${result.error}`, 'error');
+    }
     renameTarget = null;
   }
 
