@@ -120,7 +120,8 @@
         Get Started
       </button>
       <p class="text-xs text-[var(--color-text-muted)] text-center mt-3">
-        The model will begin downloading when you click Get Started.
+        The model downloads from Hugging Face as soon as the speech engine is ready.
+        Progress shows at the top of the window.
       </p>
     </div>
   </div>

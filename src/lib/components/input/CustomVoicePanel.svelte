@@ -35,6 +35,8 @@
      */
     batchMode?: boolean;
     modelLoading?: boolean;
+    /** Why the model cannot be switched now (batch or generation running), or null. */
+    modelLockedReason?: string | null;
     recommendedModelLabel?: string;
     currentModelId?: string | null;
     hasTranslation?: boolean;
@@ -61,6 +63,7 @@
     modelSupported = true,
     batchMode = false,
     modelLoading = false,
+    modelLockedReason = null,
     recommendedModelLabel = "0.6B Custom",
     currentModelId = null,
     hasTranslation = false,
@@ -107,7 +110,8 @@
           {#if onLoadModel}
             <button
               class="mt-2 text-sm text-[var(--color-accent)] hover:underline disabled:opacity-50"
-              disabled={modelLoading}
+              disabled={modelLoading || Boolean(modelLockedReason)}
+              title={modelLockedReason ?? undefined}
               onclick={onLoadModel}
             >
               {modelLoading ? 'Loading model...' : `Load ${recommendedModelLabel}`}

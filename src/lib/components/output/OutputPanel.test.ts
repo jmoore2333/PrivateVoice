@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen } from '@testing-library/svelte';
+import { render, screen, fireEvent } from '@testing-library/svelte';
 import OutputPanel from './OutputPanel.svelte';
 
 describe('OutputPanel', () => {
@@ -29,17 +29,20 @@ describe('OutputPanel', () => {
     expect(screen.getByText('Export')).toBeInTheDocument();
   });
 
-  it('shows contextual suggestion when provided', () => {
+  it('shows Stopping while a cancel is pending and disables the button', () => {
     render(OutputPanel, {
-      props: {
-        audioUrl: 'blob:test',
-        suggestion: {
-          message: 'Save as clonable voice?',
-          action: vi.fn(),
-          actionLabel: 'Save'
-        }
-      }
+      props: { isGenerating: true, isCancelling: true, elapsedTime: 3, onCancel: vi.fn() }
     });
-    expect(screen.getByText(/save as clonable voice/i)).toBeInTheDocument();
+    // (jsdom dispatches clicks to disabled buttons, so only the state is checked;
+    // ttsStore.abortGeneration also ignores a second cancel.)
+    expect(screen.getByRole('button', { name: 'Stopping...' })).toBeDisabled();
+    expect(screen.getByText(/waiting for the engine to stop/i)).toBeInTheDocument();
+  });
+
+  it('offers Cancel while generating', async () => {
+    const onCancel = vi.fn();
+    render(OutputPanel, { props: { isGenerating: true, onCancel } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(onCancel).toHaveBeenCalledTimes(1);
   });
 });

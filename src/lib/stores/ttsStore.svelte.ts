@@ -70,10 +70,17 @@ function modelSupportsMode(modelId: string | null, mode: TTSMode): boolean {
 export interface ModelDownloadState {
   status: DownloadProgress["status"];
   fileName: string;
-  bytesDownloaded: number;
-  bytesTotal: number;
-  speedMbps: number;
-  eta: number;
+  /** Progress counters: bytes when `exactBytes`, otherwise whatever units the
+   *  server's older fields used (they can be file counts), so only the ratio
+   *  is meaningful. */
+  done: number;
+  total: number;
+  /** The server reported real byte counts (total_bytes > 0). */
+  exactBytes: boolean;
+  /** Measured here from successive samples; 0 until known. */
+  bytesPerSecond: number;
+  /** Seconds left at the measured rate; 0 when unknown. */
+  etaSeconds: number;
 }
 
 /** How often /download-progress is polled while a model loads. */
@@ -197,6 +204,10 @@ function createTTSStore() {
   function startDownloadPolling(): () => void {
     let stopped = false;
     let pollInFlight = false;
+    // Rate is measured here from the byte counter rather than taken from the
+    // server's speed field, which was derived from a file-count bar.
+    let lastSample: { bytes: number; at: number } | null = null;
+    let rate = 0;
     const timer = setInterval(async () => {
       if (stopped || pollInFlight) return;
       pollInFlight = true;
@@ -204,13 +215,21 @@ function createTTSStore() {
         const progress = await ttsClient.getDownloadProgress();
         if (stopped) return;
         const { done, total } = downloadByteCounts(progress);
+        const exactBytes = (progress.total_bytes ?? 0) > 0;
+        const now = Date.now();
+        if (exactBytes && lastSample && now > lastSample.at && done >= lastSample.bytes) {
+          const instant = ((done - lastSample.bytes) * 1000) / (now - lastSample.at);
+          rate = rate > 0 ? rate * 0.7 + instant * 0.3 : instant;
+        }
+        lastSample = exactBytes ? { bytes: done, at: now } : null;
         state.modelDownload = {
           status: progress.status,
           fileName: progress.file_name ?? "",
-          bytesDownloaded: done,
-          bytesTotal: total,
-          speedMbps: progress.speed_mbps ?? 0,
-          eta: progress.eta ?? 0,
+          done,
+          total,
+          exactBytes,
+          bytesPerSecond: exactBytes ? rate : 0,
+          etaSeconds: exactBytes && rate > 0 ? Math.max(0, (total - done) / rate) : 0,
         };
       } catch {
         // Progress is informational; the load itself reports failures.
@@ -459,6 +478,10 @@ function createTTSStore() {
     state.error = null;
   }
 
+  function setError(message: string | null) {
+    state.error = message;
+  }
+
   function generateFilename(ext: string, now: Date = new Date()): string {
     const modeNames: Record<TTSMode, string> = {
       "custom-voice": "CustomVoice",
@@ -515,6 +538,7 @@ function createTTSStore() {
     setReferenceText,
     setCloneLowQualityMode,
     clearError,
+    setError,
     downloadAudio,
   };
 }

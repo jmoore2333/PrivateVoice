@@ -61,6 +61,23 @@ describe('appStore', () => {
       expect(appStore.state.startup.progress).toBe(88);
     });
 
+    it("accepts the server's downloading-model phase", () => {
+      // main.py sets this phase on every /load-model. It used to be missing
+      // from the table, so setStartupPhase threw and killed the startup poll.
+      expect(() => appStore.setStartupPhase('downloading-model')).not.toThrow();
+      expect(appStore.state.startup.phase).toBe('downloading-model');
+      expect(appStore.state.startup.progress).toBe(82);
+      expect(() => appStore.setStartupProgress(50)).not.toThrow();
+      expect(appStore.state.startup.progress).toBe(88);
+    });
+
+    it('does not throw on a phase it does not know', () => {
+      const unknown = 'phase-from-a-newer-server' as Parameters<typeof appStore.setStartupPhase>[0];
+      expect(() => appStore.setStartupPhase(unknown, 'Doing something new')).not.toThrow();
+      expect(appStore.state.startup.message).toBe('Doing something new');
+      expect(() => appStore.setStartupProgress(40)).not.toThrow();
+    });
+
     it('clamps progress to phase maximum', () => {
       appStore.setStartupPhase('downloading'); // range: 82-94
       appStore.setStartupProgress(200); // over 100%

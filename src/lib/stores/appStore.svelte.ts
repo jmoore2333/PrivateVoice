@@ -15,6 +15,8 @@ export type StartupPhase =
   | "starting-server"
   | "checking-models"
   | "downloading"
+  // The server's phase while /load-model runs (download, then load).
+  | "downloading-model"
   | "loading-model"
   | "ready"
   | "error";
@@ -70,6 +72,7 @@ const PHASE_PROGRESS: Record<StartupPhase, [number, number]> = {
   "starting-server": [70, 78],
   "checking-models": [78, 82],
   downloading: [82, 94],
+  "downloading-model": [82, 94],
   "loading-model": [94, 98],
   ready: [100, 100],
   error: [0, 0],
@@ -88,10 +91,16 @@ const PHASE_MESSAGES: Record<StartupPhase, string> = {
   "starting-server": "Starting TTS server...",
   "checking-models": "Checking model cache...",
   downloading: "Downloading model from HuggingFace...",
+  "downloading-model": "Downloading and loading the model...",
   "loading-model": "Loading model into memory...",
   ready: "Ready to generate",
   error: "An error occurred",
 };
+
+/** Progress range for a phase. Unknown phases (a newer server) must not throw. */
+function phaseRange(phase: string): [number, number] {
+  return PHASE_PROGRESS[phase as StartupPhase] ?? [0, 100];
+}
 
 function createAppStore() {
   let state = $state<AppState>({
@@ -116,16 +125,19 @@ function createAppStore() {
   });
 
   function setStartupPhase(phase: StartupPhase, customMessage?: string) {
-    const [minProgress, maxProgress] = PHASE_PROGRESS[phase];
+    // The phase comes from the server or the shell as a plain string. Indexing
+    // the table with one it did not know used to throw, which silently killed
+    // the startup poll ("downloading-model" did exactly that).
+    const [minProgress] = phaseRange(phase);
     state.startup = {
       phase,
-      message: customMessage ?? PHASE_MESSAGES[phase],
+      message: customMessage ?? PHASE_MESSAGES[phase] ?? "",
       progress: minProgress,
     };
   }
 
   function setStartupProgress(progress: number, message?: string) {
-    const [minProgress, maxProgress] = PHASE_PROGRESS[state.startup.phase];
+    const [minProgress, maxProgress] = phaseRange(state.startup.phase);
     // Map progress (0-100) to the phase's progress range
     const phaseProgress = minProgress + (progress / 100) * (maxProgress - minProgress);
 

@@ -1079,9 +1079,27 @@ describe("ttsStore", () => {
       expect(ttsStore.state.modelDownload).toMatchObject({
         status: "downloading",
         fileName: "model.safetensors",
-        bytesDownloaded: 1_000_000_000,
-        bytesTotal: 3_400_000_000,
+        done: 1_000_000_000,
+        total: 3_400_000_000,
+        exactBytes: true,
       });
+
+      // The rate is measured from successive byte counts, not taken from the
+      // server's speed field.
+      vi.mocked(ttsClient.getDownloadProgress).mockResolvedValue({
+        status: "downloading",
+        file_name: "model.safetensors",
+        bytes_downloaded: 1,
+        bytes_total: 3,
+        speed_mbps: 0.001,
+        eta: 0,
+        downloaded_bytes: 1_000_000_000 + 5_000_000,
+        total_bytes: 3_400_000_000,
+      });
+      await vi.advanceTimersByTimeAsync(MODEL_DOWNLOAD_POLL_MS);
+      const measured = ttsStore.state.modelDownload!;
+      expect(measured.bytesPerSecond).toBeGreaterThan(5_000_000);
+      expect(measured.etaSeconds).toBeGreaterThan(0);
 
       resolveLoad();
       await loading;
@@ -1091,6 +1109,42 @@ describe("ttsStore", () => {
       // Polling stops with the load, and the progress is cleared.
       expect(vi.mocked(ttsClient.getDownloadProgress).mock.calls.length).toBe(pollsAtFinish);
       expect(ttsStore.state.modelDownload).toBeNull();
+    });
+
+    it("treats the older progress fields as a ratio only, without bytes or speed", async () => {
+      vi.useFakeTimers();
+      const { MODEL_DOWNLOAD_POLL_MS } = await import("./ttsStore.svelte");
+      let resolveLoad!: () => void;
+      vi.mocked(ttsClient.loadModel).mockImplementation(
+        () => new Promise<void>((resolve) => { resolveLoad = resolve; })
+      );
+      vi.mocked(ttsClient.getModelStatus).mockResolvedValue({
+        loaded: true,
+        model_id: "0.6b",
+        device: "mps",
+        memory: { device: "mps", total_gb: 16, available_gb: 8 },
+      });
+      // A server without total_bytes: its counters may be file counts.
+      vi.mocked(ttsClient.getDownloadProgress).mockResolvedValue({
+        status: "downloading",
+        file_name: "",
+        bytes_downloaded: 1,
+        bytes_total: 4,
+        speed_mbps: 0.0001,
+        eta: 99999,
+      });
+
+      const loading = ttsStore.loadModel("0.6b");
+      await vi.advanceTimersByTimeAsync(MODEL_DOWNLOAD_POLL_MS * 3);
+      expect(ttsStore.state.modelDownload).toMatchObject({
+        done: 1,
+        total: 4,
+        exactBytes: false,
+        bytesPerSecond: 0,
+        etaSeconds: 0,
+      });
+      resolveLoad();
+      await loading;
     });
 
     it("shows the server's reason when a model switch is refused", async () => {

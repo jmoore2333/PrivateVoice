@@ -10,11 +10,13 @@
   import { settingsStore } from "$lib/stores/settingsStore.svelte";
   import { libraryStore } from "$lib/stores/libraryStore.svelte";
   import { batchStore, buildBatchItems } from "$lib/stores/batchStore.svelte";
-  import { ttsClient, PRESET_SPEAKERS, type BatchRequest, type Speaker, type SystemInfo } from "$lib/api/ttsClient";
+  import { ttsClient, resolveTtsPort, PRESET_SPEAKERS, type BatchRequest, type Speaker, type SystemInfo } from "$lib/api/ttsClient";
 
   // Layout components
   import Header from "$lib/components/layout/Header.svelte";
   import Workspace from "$lib/components/layout/Workspace.svelte";
+  import ModelLoadBanner from "$lib/components/layout/ModelLoadBanner.svelte";
+  import EngineStoppedBanner from "$lib/components/layout/EngineStoppedBanner.svelte";
 
   // Input panels
   import CustomVoicePanel from "$lib/components/input/CustomVoicePanel.svelte";
@@ -46,8 +48,19 @@
 
   // Local state
   let healthInterval: ReturnType<typeof setInterval> | null = null;
+  let healthPollInFlight = false;
   let unlistenStartup: (() => void) | null = null;
   let unlistenLog: (() => void) | null = null;
+  let unlistenExit: (() => void) | null = null;
+  /**
+   * True once the engine has answered for the first time. From then on the
+   * main window stays up: a later crash shows a banner, not the loading screen.
+   */
+  let startupDone = $state(false);
+  /** Set when the engine process exits unexpectedly (Tauri "sidecar-exited"). */
+  let engineStopped = $state<{ code: number | null } | null>(null);
+  let isRestartingEngine = $state(false);
+  let engineRestartError = $state<string | null>(null);
   let libraryOpen = $state(false);
   let generationStartTime = $state<number | null>(null);
   let elapsedTime = $state(0);
@@ -115,18 +128,32 @@
   });
 
   // Derived state
-  // "checking-models" means the server is up and API-ready — treat as startup complete.
-  // The Tauri sidecar event reliably fires this phase; HTTP polling may lag behind.
-  const isStartupComplete = $derived(
-    appState.startup.phase === "ready" || appState.startup.phase === "checking-models"
-  );
+  // The engine is up and has told us what is loaded. Gating on this (not on a
+  // startup phase string) means a phase the UI does not know cannot stall it.
+  const serverUsable = $derived(startupDone && ttsState.serverConnected);
   const showOnboarding = $derived(!settingsStore.state.hasCompletedOnboarding);
 
+  /**
+   * Why the model cannot be switched now, or null. Loading another model
+   * unloads the current one under any running work: a batch fails and
+   * discards every finished item.
+   */
+  const modelLockedReason = $derived(
+    batchState.isProcessing
+      ? "A batch is running. Wait for it to finish, or cancel it, before switching models."
+      : ttsState.isGenerating
+        ? "Wait for the current generation to finish before switching models."
+        : startupDone && !ttsState.serverConnected
+          ? "The speech engine is not running."
+          : null
+  );
+
   function computeStatus(): 'ready' | 'generating' | 'downloading' | 'loading' | 'error' {
-    if (ttsState.error) return 'error';
+    if (engineStopped || ttsState.error) return 'error';
     if (ttsState.isGenerating) return 'generating';
-    if (ttsState.isLoadingModel) return 'loading';
-    if (appState.download.status !== 'idle') return 'downloading';
+    if (ttsState.isLoadingModel) {
+      return ttsState.modelDownload?.status === 'downloading' ? 'downloading' : 'loading';
+    }
     return 'ready';
   }
 
@@ -212,13 +239,17 @@
     }
   });
 
-  // Auto-load model when server is ready and onboarding was already completed
-  // This handles returning users who already went through onboarding
-  // Respects the autoLoadModel setting (defaults to true)
+  // The ONE place that auto-loads a model: once the engine is up and the
+  // Welcome dialog is closed. Welcome stores the chosen model as the default,
+  // so first launch and later launches take the same path. Before this, the
+  // startup poll and the Welcome dialog each started loads of their own; a
+  // download could begin behind the dialog, and two models could load at once.
+  // After an engine crash nothing is loaded automatically: the load may be
+  // what crashed it.
   let hasAutoLoaded = $state(false);
   $effect(() => {
     if (
-      isStartupComplete &&
+      serverUsable &&
       !showOnboarding &&
       settingsStore.state.autoLoadModel &&
       !ttsState.modelLoaded &&
@@ -252,14 +283,22 @@
     }
   });
 
-  // --- Keep existing lifecycle code from current +page.svelte ---
   onMount(() => {
     listen<{ phase: string; message: string; progress: number }>("sidecar-startup", (event) => {
+      // Only the loading screen shows these. After startup the shell keeps
+      // emitting phases it guesses from log lines; they must not change state.
+      if (startupDone) return;
       const { phase, message, progress } = event.payload;
       appStore.setStartupPhase(phase as StartupPhase, message);
       appStore.setStartupProgress(progress);
     }).then((unlisten) => {
       unlistenStartup = unlisten;
+    });
+
+    listen<{ code: number | null; during_startup: boolean }>("sidecar-exited", (event) => {
+      handleEngineExited(event.payload);
+    }).then((unlisten) => {
+      unlistenExit = unlisten;
     });
 
     listen<{ level: string; message: string; timestamp: string }>("sidecar-log", (event) => {
@@ -272,108 +311,123 @@
   });
 
   onDestroy(() => {
-    if (healthInterval) clearInterval(healthInterval);
+    stopHealthPoll();
     if (unlistenStartup) unlistenStartup();
     if (unlistenLog) unlistenLog();
+    if (unlistenExit) unlistenExit();
     if (elapsedInterval) clearInterval(elapsedInterval);
   });
 
   async function startServer() {
+    stopHealthPoll();
     try {
-      appStore.setStartupPhase("initializing", "Starting Python environment...");
+      if (!startupDone) {
+        appStore.setStartupPhase("initializing", "Starting Python environment...");
+      }
       const accessToken = await invoke<string>("get_tts_access_token");
       ttsClient.setAccessToken(accessToken);
       await invoke("start_tts_server");
-
-      // Attempt an immediate health check to unblock UI even if startup-status is delayed.
-      try {
-        await ttsStore.checkServerHealth();
-      } catch {
-        // Ignore; health polling below will retry.
-      }
-
-      healthInterval = setInterval(async () => {
-        try {
-          let statusPhase: StartupPhase | null = null;
-
-          await ttsClient.health();
-
-          // Ensure serverConnected is set before proceeding
-          if (!ttsState.serverConnected) {
-            await ttsStore.checkServerHealth();
-          }
-
-          if (startupStatusAvailable) {
-            try {
-              const status = await ttsClient.getStartupStatus();
-              appStore.setStartupPhase(status.phase as StartupPhase, status.message);
-              appStore.setStartupProgress(status.progress);
-              statusPhase = status.phase as StartupPhase;
-
-              if (status.phase === "downloading") {
-                const download = await ttsClient.getDownloadProgress();
-                appStore.updateDownloadProgress({
-                  status: download.status,
-                  fileName: download.file_name,
-                  bytesDownloaded: download.bytes_downloaded,
-                  bytesTotal: download.bytes_total,
-                  speedMbps: download.speed_mbps,
-                  eta: download.eta,
-                });
-              }
-            } catch (e) {
-              const statusCode = (e as Error & { status?: number }).status;
-              if (statusCode === 404) {
-                startupStatusAvailable = false;
-                appStore.setStartupPhase("ready", "Server connected");
-                appStore.setStartupProgress(100);
-                statusPhase = "ready";
-              } else {
-                throw e;
-              }
-            }
-          } else {
-            appStore.setStartupPhase("ready", "Server connected");
-            appStore.setStartupProgress(100);
-            statusPhase = "ready";
-          }
-
-          if (ttsState.serverConnected && !hasFetchedSystemInfo) {
-            hasFetchedSystemInfo = true;
-            debugStore.fetchSystemInfo();
-          }
-
-          // "checking-models" means the server is up and waiting for model load —
-          // this is a valid startup-complete state (server is usable).
-          if (statusPhase === "ready" || statusPhase === "checking-models") {
-            if (healthInterval) {
-              clearInterval(healthInterval);
-              healthInterval = null;
-            }
-
-            // Ensure UI reflects ready state
-            if (statusPhase === "checking-models") {
-              appStore.setStartupPhase("ready", "Server connected");
-              appStore.setStartupProgress(100);
-            }
-
-            await ttsStore.refreshModelStatus();
-
-            // Auto-load the recommended model if none is loaded
-            if (settingsStore.state.autoLoadModel && !ttsState.modelLoaded) {
-              const recommended = getRecommendedModel(ttsState.mode);
-              ttsStore.loadModel(recommended);
-            }
-          }
-        } catch (pollErr) {
-          // Server not ready yet — log for diagnostics
-          console.debug("[health-poll] waiting for server:", pollErr);
-        }
-      }, 500);
+      // The shell may have moved the engine off 8765 if another program holds it.
+      ttsClient.setPort(await resolveTtsPort((cmd) => invoke(cmd)));
+      pollUntilConnected();
     } catch (e) {
       console.error("Failed to start TTS server:", e);
-      appStore.setStartupError(`Failed to start server: ${e}`);
+      if (startupDone) {
+        isRestartingEngine = false;
+        engineRestartError = `Restart failed: ${e}`;
+      } else {
+        appStore.setStartupError(`Failed to start server: ${e}`);
+      }
     }
+  }
+
+  function stopHealthPoll() {
+    if (healthInterval) {
+      clearInterval(healthInterval);
+      healthInterval = null;
+    }
+  }
+
+  /**
+   * Poll until the engine answers, then stop. The poll no longer loads
+   * models or tracks their progress; ttsStore.loadModel does both.
+   */
+  function pollUntilConnected() {
+    stopHealthPoll();
+    const tick = async () => {
+      if (healthPollInFlight) return;
+      healthPollInFlight = true;
+      try {
+        if (!startupDone && startupStatusAvailable) {
+          await showServerStartupPhase();
+        }
+        await ttsStore.checkServerHealth();
+        if (ttsState.serverConnected && healthInterval) {
+          stopHealthPoll();
+          handleServerConnected();
+        }
+      } catch (pollErr) {
+        console.debug("[health-poll] waiting for server:", pollErr);
+      } finally {
+        healthPollInFlight = false;
+      }
+    };
+    healthInterval = setInterval(tick, 500);
+    void tick();
+  }
+
+  /** Show the server's own startup phase on the loading screen, if it has one. */
+  async function showServerStartupPhase() {
+    try {
+      const status = await ttsClient.getStartupStatus();
+      appStore.setStartupPhase(status.phase as StartupPhase, status.message);
+      appStore.setStartupProgress(status.progress);
+    } catch (e) {
+      if ((e as Error & { status?: number }).status === 404) {
+        startupStatusAvailable = false;
+      }
+      // Otherwise the engine is not listening yet; the health check decides.
+    }
+  }
+
+  function handleServerConnected() {
+    startupDone = true;
+    engineStopped = null;
+    isRestartingEngine = false;
+    engineRestartError = null;
+    appStore.setStartupPhase("ready", "Server connected");
+    appStore.setStartupProgress(100);
+    if (!hasFetchedSystemInfo) {
+      hasFetchedSystemInfo = true;
+      debugStore.fetchSystemInfo();
+    }
+  }
+
+  /** The engine process exited without being asked to (sidecar-exited). */
+  function handleEngineExited(payload: { code?: number | null; during_startup?: boolean } | null) {
+    const code = typeof payload?.code === "number" ? payload.code : null;
+    console.error(`[engine] stopped unexpectedly (exit code ${code ?? "none"})`);
+    stopHealthPoll();
+    ttsStore.markServerDisconnected();
+    if (!startupDone) {
+      // Still on the loading screen: report it there, with its Retry button.
+      appStore.setStartupError(
+        `The speech engine stopped unexpectedly${code === null ? "" : ` (exit code ${code})`}.`
+      );
+      return;
+    }
+    // Do not auto-load after a restart; loading a model may be what crashed it.
+    hasAutoLoaded = true;
+    isRestartingEngine = false;
+    engineRestartError = null;
+    engineStopped = { code };
+  }
+
+  async function handleRestartEngine() {
+    if (isRestartingEngine) return;
+    isRestartingEngine = true;
+    engineRestartError = null;
+    await startServer();
   }
 
   function handleRetry() {
@@ -498,16 +552,26 @@
     renameTarget = null;
   }
 
+  /** Every user-initiated model load goes through here. */
+  function requestModelLoad(modelId: string) {
+    if (modelLockedReason) {
+      // The controls are disabled; this guards shortcuts and stale clicks.
+      ttsStore.setError(modelLockedReason);
+      return;
+    }
+    ttsStore.loadModel(modelId);
+  }
+
   function handleLoadVoiceDesignModel() {
-    ttsStore.loadModel(recommendedDesignModelId);
+    requestModelLoad(recommendedDesignModelId);
   }
 
   function handleLoadVoiceCloneModel() {
-    ttsStore.loadModel(recommendedCloneModelId);
+    requestModelLoad(recommendedCloneModelId);
   }
 
   function handleLoadCustomVoiceModel() {
-    ttsStore.loadModel(recommendedCustomModelId);
+    requestModelLoad(recommendedCustomModelId);
   }
 
   async function handleReferenceAudioChange(blob: Blob, url: string) {
@@ -856,9 +920,10 @@
     batchMode = !batchMode;
   }
 
-  function handleOnboardingComplete(selectedModel: string) {
-    // Load the selected model after onboarding
-    ttsStore.loadModel(selectedModel);
+  function handleOnboardingComplete(_selectedModel: string) {
+    // Welcome saved the choice as the default model. The auto-load effect
+    // loads it as soon as the engine is ready, which on first launch can be
+    // minutes after this click.
   }
 </script>
 
@@ -870,7 +935,7 @@
 {/if}
 
 <!-- Loading Screen -->
-{#if !isStartupComplete && !ttsState.serverConnected}
+{#if !startupDone}
   <LoadingScreen
     phase={appState.startup.phase}
     message={appState.startup.message}
@@ -883,7 +948,7 @@
 <!-- Main App -->
 <div
   class="h-screen flex flex-col bg-[var(--color-bg-deep)]"
-  class:hidden={!isStartupComplete && !ttsState.serverConnected}
+  class:hidden={!startupDone}
 >
   <!-- Header -->
   <Header
@@ -892,11 +957,30 @@
     status={currentStatus}
     statusDetail={ttsState.isGenerating ? `${elapsedTime.toFixed(1)}s` : undefined}
     isLoadingModel={ttsState.isLoadingModel}
+    {modelLockedReason}
     onModeChange={handleModeChange}
-    onModelChange={(modelId) => ttsStore.loadModel(modelId)}
+    onModelChange={requestModelLoad}
     onSettingsClick={() => settingsStore.open()}
     onHelpClick={() => helpStore.open()}
   />
+
+  <!-- The engine process died after startup -->
+  {#if engineStopped}
+    <EngineStoppedBanner
+      code={engineStopped.code}
+      restarting={isRestartingEngine}
+      restartError={engineRestartError}
+      onRestart={handleRestartEngine}
+    />
+  {/if}
+
+  <!-- Model load, with download progress the first time a model is used -->
+  {#if ttsState.isLoadingModel}
+    <ModelLoadBanner
+      modelLabel={getModelLabel(ttsState.loadingModelId ?? '')}
+      download={ttsState.modelDownload}
+    />
+  {/if}
 
   <!-- Error Banner -->
   {#if ttsState.error}
@@ -974,6 +1058,7 @@
             modelSupported={customVoiceModelSupported}
             batchMode={inBatchMode}
             modelLoading={ttsState.isLoadingModel}
+            {modelLockedReason}
             recommendedModelLabel={recommendedCustomModelLabel}
             currentModelId={ttsState.modelId}
             isGenerating={ttsState.isGenerating}
@@ -998,6 +1083,7 @@
             modelSupported={voiceCloneModelSupported}
             batchMode={inBatchMode}
             modelLoading={ttsState.isLoadingModel}
+            {modelLockedReason}
             recommendedModelLabel={recommendedCloneModelLabel}
             recommendedModelHint={recommendedCloneHint}
             isGenerating={ttsState.isGenerating}
@@ -1037,6 +1123,7 @@
             modelLoaded={voiceDesignModelLoaded}
             batchMode={inBatchMode}
             modelLoading={ttsState.isLoadingModel}
+            {modelLockedReason}
             recommendedModelLabel={recommendedDesignModelLabel}
             onGenerate={handleGenerate}
             onLoadModel={handleLoadVoiceDesignModel}
@@ -1133,6 +1220,7 @@
           bind:this={outputPanelRef}
           audioUrl={ttsState.audioUrl ?? undefined}
           isGenerating={ttsState.isGenerating}
+          isCancelling={ttsState.isCancelling}
           {elapsedTime}
           generatingText={ttsState.text}
           onRegenerate={handleGenerate}

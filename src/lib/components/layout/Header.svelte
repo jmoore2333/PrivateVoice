@@ -9,6 +9,12 @@
     status: Status;
     statusDetail?: string;
     isLoadingModel?: boolean;
+    /**
+     * Why the model cannot be switched right now (a batch or a generation is
+     * running), or null when it can. Switching unloads the model under the
+     * running work, which fails it and discards every finished batch item.
+     */
+    modelLockedReason?: string | null;
     onModeChange?: (mode: TTSMode) => void;
     onModelChange?: (modelId: string) => void;
     onSettingsClick?: () => void;
@@ -21,6 +27,7 @@
     status,
     statusDetail,
     isLoadingModel = false,
+    modelLockedReason = null,
     onModeChange,
     onModelChange,
     onSettingsClick,
@@ -28,6 +35,12 @@
   }: Props = $props();
 
   let showModelMenu = $state(false);
+  const modelLocked = $derived(isLoadingModel || Boolean(modelLockedReason));
+
+  // Close an open menu if the model becomes locked while it is showing.
+  $effect(() => {
+    if (modelLocked && showModelMenu) showModelMenu = false;
+  });
   let modelSwitchPrompt = $state<{ mode: TTSMode; recommendedModel: string; label: string } | null>(null);
 
   // Clear the model-switch banner when the loaded model becomes compatible
@@ -61,6 +74,7 @@
 
   function handleModelSelect(id: string) {
     showModelMenu = false;
+    if (modelLocked) return;
     onModelChange?.(id);
   }
 
@@ -83,7 +97,7 @@
   }
 
   function acceptModelSwitch() {
-    if (modelSwitchPrompt) {
+    if (modelSwitchPrompt && !modelLocked) {
       onModelChange?.(modelSwitchPrompt.recommendedModel);
       modelSwitchPrompt = null;
     }
@@ -125,9 +139,13 @@
         class="flex items-center gap-2 px-3 py-1.5 rounded-lg text-sm
           bg-[var(--color-bg-elevated)] border border-[var(--color-border-default)]
           hover:border-[var(--color-border-strong)] transition-colors
-          {isLoadingModel ? 'opacity-50 cursor-wait' : ''}"
+          {isLoadingModel ? 'opacity-50 cursor-wait' : modelLockedReason ? 'opacity-50 cursor-not-allowed' : ''}"
         onclick={() => showModelMenu = !showModelMenu}
-        disabled={isLoadingModel}
+        disabled={modelLocked}
+        aria-haspopup="menu"
+        aria-expanded={showModelMenu}
+        title={modelLockedReason ?? undefined}
+        data-testid="model-menu-button"
       >
         <span class="text-[var(--color-text-secondary)]">Model:</span>
         <span class="font-mono text-[var(--color-text-primary)]">
@@ -224,8 +242,10 @@
     </span>
     <div class="flex items-center gap-3">
       <button
-        class="text-sm font-medium text-[var(--color-accent)] hover:underline"
+        class="text-sm font-medium text-[var(--color-accent)] hover:underline disabled:opacity-50 disabled:no-underline disabled:cursor-not-allowed"
         onclick={acceptModelSwitch}
+        disabled={modelLocked}
+        title={modelLockedReason ?? undefined}
       >
         Load {modelSwitchPrompt.label}
       </button>

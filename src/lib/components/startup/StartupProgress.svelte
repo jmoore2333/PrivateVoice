@@ -24,6 +24,7 @@
     "starting-server": "Starting Server",
     "checking-models": "Checking Models",
     downloading: "Downloading",
+    "downloading-model": "Downloading Model",
     "loading-model": "Loading Model",
     ready: "Ready",
     error: "Error",

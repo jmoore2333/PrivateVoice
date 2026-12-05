@@ -32,6 +32,8 @@
     textTranslationError?: string | null;
     modelSupported?: boolean;
     modelLoading?: boolean;
+    /** Why the model cannot be switched now (batch or generation running), or null. */
+    modelLockedReason?: string | null;
     recommendedModelLabel?: string;
     recommendedModelHint?: string;
     onGenerate: () => void;
@@ -68,6 +70,7 @@
     textTranslationError = null,
     modelSupported = true,
     modelLoading = false,
+    modelLockedReason = null,
     recommendedModelLabel = "0.6B Base",
     recommendedModelHint = "",
     onGenerate,
@@ -113,7 +116,8 @@
           {#if onLoadModel}
             <button
               class="mt-2 text-sm text-[var(--color-accent)] hover:underline disabled:opacity-50"
-              disabled={modelLoading}
+              disabled={modelLoading || Boolean(modelLockedReason)}
+              title={modelLockedReason ?? undefined}
               onclick={onLoadModel}
             >
               {modelLoading ? 'Loading model...' : `Load ${recommendedModelLabel}`}

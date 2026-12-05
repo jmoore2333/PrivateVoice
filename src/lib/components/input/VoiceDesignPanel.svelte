@@ -27,6 +27,8 @@
     elapsedTime?: number;
     modelLoaded: boolean;
     modelLoading: boolean;
+    /** Why the model cannot be switched now (batch or generation running), or null. */
+    modelLockedReason?: string | null;
     recommendedModelLabel?: string;
     hasTranslation?: boolean;
     isTranslatingText?: boolean;
@@ -50,6 +52,7 @@
     elapsedTime = 0,
     modelLoaded,
     modelLoading,
+    modelLockedReason = null,
     recommendedModelLabel = "1.7B Design",
     hasTranslation = false,
     isTranslatingText = false,
@@ -92,7 +95,8 @@
           </p>
           <button
             class="mt-2 text-sm text-[var(--color-accent)] hover:underline disabled:opacity-50"
-            disabled={modelLoading}
+            disabled={modelLoading || Boolean(modelLockedReason)}
+            title={modelLockedReason ?? undefined}
             onclick={onLoadModel}
           >
             {modelLoading ? 'Loading model...' : `Load ${recommendedModelLabel}`}
