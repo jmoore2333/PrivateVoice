@@ -3,6 +3,21 @@
  */
 
 import { ttsClient, type LogEntry, type SystemInfo } from "$lib/api/ttsClient";
+import { isTauri } from "$lib/utils/tauri";
+
+/**
+ * Log fields that carry what the user typed, recorded or described. Older
+ * engines log the first characters of them; the console must not show them,
+ * because console logs get pasted into public bug reports. Each such field is
+ * the last one on its line, so everything after the "=" is hidden.
+ */
+const USER_TEXT_FIELD =
+  /\b(text|desc|description|voice_description|instruct|instruction|transcript|ref_text|reference_text)=.*$/i;
+
+/** Hide user text in a log message. */
+export function redactUserText(message: string): string {
+  return message.replace(USER_TEXT_FIELD, "$1=[hidden]");
+}
 
 export type LogLevel = "DEBUG" | "INFO" | "WARNING" | "ERROR";
 
@@ -36,38 +51,41 @@ function createDebugStore() {
     autoScroll: true,
   });
 
-  function addLog(entry: LogEntry) {
-    const debugEntry: DebugLogEntry = {
-      ...entry,
-      id: logIdCounter++,
-    };
+  function toDebugEntry(entry: LogEntry): DebugLogEntry {
+    return { ...entry, message: redactUserText(entry.message), id: logIdCounter++ };
+  }
 
-    state.logs = [...state.logs.slice(-(MAX_LOGS - 1)), debugEntry];
+  function addLog(entry: LogEntry) {
+    state.logs = [...state.logs.slice(-(MAX_LOGS - 1)), toDebugEntry(entry)];
   }
 
   function addLogs(entries: LogEntry[]) {
-    const debugEntries = entries.map((entry) => ({
-      ...entry,
-      id: logIdCounter++,
-    }));
-
-    state.logs = [...state.logs, ...debugEntries].slice(-MAX_LOGS);
+    state.logs = [...state.logs, ...entries.map(toDebugEntry)].slice(-MAX_LOGS);
   }
 
-  async function fetchLogs(count: number = 100, replace: boolean = false) {
+  /**
+   * Reload the log from its source, replacing what is shown.
+   *
+   * Inside the app the live "sidecar-log" events and the shell's
+   * get_sidecar_logs buffer are the same lines in the same format, so a
+   * refresh replaces the list with that buffer. The server's /logs uses a
+   * different format and would only duplicate them; it is used only outside
+   * the app (pnpm dev), where there are no live events. Refreshing used to
+   * append, so every poll and every click added the same lines again.
+   */
+  async function fetchLogs(count: number = 200) {
     state.isLoading = true;
     try {
-      const logs = await ttsClient.getLogs(count);
-      if (replace) {
-        if (logs.length > 0) {
-          const debugEntries = logs.map((entry) => ({
-            ...entry,
-            id: logIdCounter++,
-          }));
-          state.logs = debugEntries.slice(-MAX_LOGS);
-        }
+      let logs: LogEntry[];
+      if (isTauri()) {
+        const { invoke } = await import("@tauri-apps/api/core");
+        logs = await invoke<LogEntry[]>("get_sidecar_logs", { count });
       } else {
-        addLogs(logs);
+        logs = await ttsClient.getLogs(count);
+      }
+      if (!Array.isArray(logs)) logs = [];
+      if (logs.length > 0 || state.logs.length === 0) {
+        state.logs = logs.map(toDebugEntry).slice(-MAX_LOGS);
       }
     } catch (e) {
       console.error("Failed to fetch logs:", e);

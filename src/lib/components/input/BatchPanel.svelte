@@ -8,9 +8,12 @@
     progress: BatchProgress;
     resultsCount: number;
     error?: string | null;
+    /** Export format; decides the extension shown after each output name. */
+    format?: string;
     onAddFiles?: (files: FileList | File[]) => void;
     onRemoveFile?: (id: string) => void;
-    onOutputFilenameChange?: (id: string, value: string) => void;
+    onOutputNameChange?: (id: string, value: string) => void;
+    onOutputNameCommit?: (id: string) => void;
     onStart?: () => void;
     onCancel?: () => void;
     onDownload?: () => void;
@@ -22,13 +25,17 @@
     progress,
     resultsCount = 0,
     error = null,
+    format = "wav",
     onAddFiles,
     onRemoveFile,
-    onOutputFilenameChange,
+    onOutputNameChange,
+    onOutputNameCommit,
     onStart,
     onCancel,
     onDownload,
   }: Props = $props();
+
+  const extension = $derived(format === "mp3" ? ".mp3" : ".wav");
 
   let dragActive = $state(false);
   let fileInput = $state<HTMLInputElement | null>(null);
@@ -51,7 +58,8 @@
 
   function handleDragOver(event: DragEvent) {
     event.preventDefault();
-    dragActive = true;
+    if (event.dataTransfer) event.dataTransfer.dropEffect = isProcessing ? "none" : "copy";
+    dragActive = !isProcessing;
   }
 
   function handleDragLeave(event: DragEvent) {
@@ -61,8 +69,12 @@
 
   function handleDrop(event: DragEvent) {
     event.preventDefault();
+    // The window-level handler must not treat this as a stray drop.
+    event.stopPropagation();
     dragActive = false;
+    if (isProcessing) return;
     if (event.dataTransfer?.files?.length) {
+      // The store keeps only .txt/.md files and names the rest.
       onAddFiles?.(event.dataTransfer.files);
     }
   }
@@ -79,14 +91,14 @@
   <div>
     <h3 class="text-sm font-semibold text-[var(--color-text-primary)]">Batch Processing</h3>
     <p class="text-xs text-[var(--color-text-muted)] mt-1">
-      Add `.txt` files and generate one audio output per file using current voice settings.
+      Add `.txt` or `.md` files and generate one audio output per file using current voice settings.
     </p>
   </div>
 
   <input
     bind:this={fileInput}
     type="file"
-    accept=".txt,text/plain"
+    accept=".txt,.md,text/plain,text/markdown"
     multiple
     class="hidden"
     onchange={handlePickedFiles}
@@ -141,13 +153,18 @@
             </button>
           </div>
 
-          <input
-            type="text"
-            value={file.outputFilename}
-            class="w-full px-2.5 py-2 rounded-lg bg-[var(--color-bg-surface)] border border-[var(--color-border-default)] text-xs text-[var(--color-text-primary)]"
-            oninput={(event) => onOutputFilenameChange?.(file.id, (event.target as HTMLInputElement).value)}
-            disabled={isProcessing}
-          />
+          <div class="flex items-center gap-1.5">
+            <input
+              type="text"
+              value={file.outputName}
+              aria-label={`Output file name for ${file.name}`}
+              class="flex-1 min-w-0 px-2.5 py-2 rounded-lg bg-[var(--color-bg-surface)] border border-[var(--color-border-default)] text-xs text-[var(--color-text-primary)]"
+              oninput={(event) => onOutputNameChange?.(file.id, (event.target as HTMLInputElement).value)}
+              onchange={() => onOutputNameCommit?.(file.id)}
+              disabled={isProcessing}
+            />
+            <span class="text-xs text-[var(--color-text-muted)] font-mono">{extension}</span>
+          </div>
 
           <p class="text-xs text-[var(--color-text-muted)] line-clamp-3 whitespace-pre-wrap">
             {file.text}
@@ -181,7 +198,7 @@
 
   <div class="flex items-center gap-2">
     <button
-      class="px-4 py-2 rounded-lg bg-[var(--color-accent)] text-white text-sm font-medium hover:bg-[var(--color-accent-hover)] disabled:opacity-50 disabled:cursor-not-allowed"
+      class="px-4 py-2 rounded-lg bg-[var(--color-accent)] text-[var(--color-on-accent)] text-sm font-medium hover:bg-[var(--color-accent-hover)] disabled:opacity-50 disabled:cursor-not-allowed"
       onclick={onStart}
       disabled={isProcessing || files.length === 0}
     >

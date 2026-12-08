@@ -2,7 +2,37 @@
  * HTTP client for the TTS sidecar server.
  */
 
-const BASE_URL = "http://127.0.0.1:8765";
+/**
+ * Port the sidecar listens on unless the shell had to pick another one.
+ *
+ * The shell falls back to 8766..8770 when 8765 is held by an unrelated
+ * process, and reports the port it chose through the `get_tts_port` command
+ * (see resolveTtsPort). Always 127.0.0.1, never "localhost": localhost can
+ * resolve to ::1 first, where nothing listens.
+ */
+export const DEFAULT_TTS_PORT = 8765;
+
+function isValidPort(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 65535;
+}
+
+/**
+ * Ask the Tauri shell which port the sidecar uses.
+ *
+ * Never throws: outside Tauri, on an IPC failure or on a nonsensical answer it
+ * returns the default port, which is what the server uses in every case except
+ * a port collision.
+ */
+export async function resolveTtsPort(
+  invokeFn: (cmd: string) => Promise<unknown>
+): Promise<number> {
+  try {
+    const port = await invokeFn("get_tts_port");
+    return isValidPort(port) ? port : DEFAULT_TTS_PORT;
+  } catch {
+    return DEFAULT_TTS_PORT;
+  }
+}
 
 export interface HealthResponse {
   status: string;
@@ -33,6 +63,24 @@ export interface DownloadProgress {
   bytes_total: number;
   speed_mbps: number;
   eta: number;
+  /** Byte-accurate progress. Newer servers only; 0 when unknown. */
+  downloaded_bytes?: number;
+  total_bytes?: number;
+}
+
+/**
+ * Bytes done and expected for a download, preferring the byte-accurate fields.
+ *
+ * `bytes_downloaded`/`bytes_total` come from a tqdm hook that can count files
+ * rather than bytes, so they are only a fallback for servers that do not
+ * report `total_bytes`.
+ */
+export function downloadByteCounts(p: DownloadProgress): { done: number; total: number } {
+  const total = p.total_bytes ?? 0;
+  if (total > 0) {
+    return { done: Math.min(p.downloaded_bytes ?? 0, total), total };
+  }
+  return { done: p.bytes_downloaded ?? 0, total: p.bytes_total ?? 0 };
 }
 
 export interface SystemInfo {
@@ -43,6 +91,7 @@ export interface SystemInfo {
   memory_total_gb: number;
   memory_available_gb: number;
   cache_dir: string;
+  supported_mp3_bitrates?: number[];
 }
 
 export interface LogEntry {
@@ -69,6 +118,8 @@ export interface CustomVoiceRequest {
   seed?: number | null;
   sample_rate?: number | null;
   bit_depth?: number;
+  /** kbps, used when format is mp3 (128, 192, 256 or 320). */
+  mp3_bitrate?: number;
 }
 
 export interface VoiceDesignRequest {
@@ -80,6 +131,8 @@ export interface VoiceDesignRequest {
   seed?: number | null;
   sample_rate?: number | null;
   bit_depth?: number;
+  /** kbps, used when format is mp3 (128, 192, 256 or 320). */
+  mp3_bitrate?: number;
 }
 
 export interface VoiceCloneRequestOptions {
@@ -89,6 +142,8 @@ export interface VoiceCloneRequestOptions {
   seed?: number | null;
   sample_rate?: number | null;
   bit_depth?: number;
+  /** kbps, used when format is mp3 (128, 192, 256 or 320). */
+  mp3_bitrate?: number;
 }
 
 export interface BatchItem {
@@ -208,6 +263,31 @@ export class GenerationTimeoutError extends Error {
 }
 
 /**
+ * A non-2xx answer from the server, carrying its status and its `detail` text.
+ *
+ * 409 (busy), 413 (upload too large) and 422 (text too long, too many batch
+ * items) carry a human-readable `detail` that is shown to the user as-is.
+ */
+export class ApiError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+/** Status the server uses for a request it stopped because it was cancelled. */
+const CANCELLED_STATUS = 499;
+
+/** Shown when a 409/413/422 response arrives without a readable `detail`. */
+const STATUS_FALLBACKS: Record<number, string> = {
+  409: "The speech engine is busy with another task. Wait for it to finish, then try again.",
+  413: "The upload is too large for the speech engine.",
+  422: "The speech engine rejected the request as too large or invalid.",
+};
+
+/**
  * True when a rejection represents a deliberate stop rather than a failure.
  *
  * Covers the bare `abort()` DOMException as well, so a caller that aborts
@@ -218,13 +298,33 @@ export function isCancellation(e: unknown): boolean {
   return e instanceof DOMException && e.name === "AbortError";
 }
 
-class TTSClient {
-  private baseUrl: string;
-  private authToken: string | null = null;
-  private _abortController: AbortController | null = null;
+type RequestKind = "single" | "batch";
 
-  constructor(baseUrl: string = BASE_URL) {
-    this.baseUrl = baseUrl;
+class TTSClient {
+  private port: number = DEFAULT_TTS_PORT;
+  private authToken: string | null = null;
+  /**
+   * One controller per kind of request. A single generation started while a
+   * batch runs (Cmd+Enter with leftover text) used to replace the batch's
+   * controller, so Cancel and the stall watchdog aborted the wrong request.
+   */
+  private controllers: Record<RequestKind, AbortController | null> = {
+    single: null,
+    batch: null,
+  };
+
+  get baseUrl(): string {
+    return `http://127.0.0.1:${this.port}`;
+  }
+
+  get currentPort(): number {
+    return this.port;
+  }
+
+  /** Point the client at the port the shell reported. Invalid values fall back to the default. */
+  setPort(port: unknown): number {
+    this.port = isValidPort(port) ? port : DEFAULT_TTS_PORT;
+    return this.port;
   }
 
   setAccessToken(token: string | null): void {
@@ -246,40 +346,69 @@ class TTSClient {
   }
 
   /**
-   * Create a signal for generation requests. Pass `null` to skip the total-time cap.
+   * Run a generation request under its own AbortController. Pass `null` as the
+   * timeout to skip the total-time cap.
    *
-   * The timer closes over the LOCAL controller, not `this._abortController`.
-   * With the field, a timer armed by a request that finished normally (nothing
-   * clears it in that case) would later fire and abort whichever request
-   * happened to be in flight.
+   * The timer closes over the LOCAL controller, and the slot is cleared only if
+   * it still holds this request's controller. Clearing it unconditionally let a
+   * finishing request wipe a newer request's controller, which then could not
+   * be cancelled.
    */
-  private createGenerationSignal(
-    timeoutMs: number | null = SINGLE_GENERATION_TIMEOUT_MS
-  ): AbortSignal {
+  private async withGenerationSignal<T>(
+    kind: RequestKind,
+    timeoutMs: number | null,
+    run: (signal: AbortSignal) => Promise<T>
+  ): Promise<T> {
     const controller = new AbortController();
-    this._abortController = controller;
+    this.controllers[kind] = controller;
 
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
     if (timeoutMs !== null) {
-      const timeoutId = setTimeout(
+      timeoutId = setTimeout(
         () => controller.abort(new GenerationTimeoutError(timeoutMs)),
         timeoutMs
       );
-      controller.signal.addEventListener("abort", () => clearTimeout(timeoutId), { once: true });
     }
-    return controller.signal;
+    try {
+      return await run(controller.signal);
+    } finally {
+      if (timeoutId !== null) clearTimeout(timeoutId);
+      if (this.controllers[kind] === controller) this.controllers[kind] = null;
+    }
   }
 
-  /** Abort the current generation request. */
-  abortGeneration(): void {
+  private abortKind(kind: RequestKind): void {
     // Abort with a real Error. Passing a string made fetch reject with that
     // string, which is neither an Error nor a DOMException, so every caller's
     // catch fell through to a hardcoded "...failed" message (issue #13).
-    this._abortController?.abort(new GenerationCancelledError());
-    this._abortController = null;
+    this.controllers[kind]?.abort(new GenerationCancelledError());
+    this.controllers[kind] = null;
   }
 
-  get isGenerating(): boolean {
-    return this._abortController !== null;
+  /** Stop waiting for the current single generation (not a running batch). */
+  abortGeneration(): void {
+    this.abortKind("single");
+  }
+
+  /** Stop waiting for the current batch (not a single generation). */
+  abortBatch(): void {
+    this.abortKind("batch");
+  }
+
+  /**
+   * Turn a non-2xx response into the error a caller should see.
+   *
+   * 499, or 409 whose detail is "cancelled", means the server stopped the work
+   * because it was asked to; that is a cancellation, not a failure.
+   */
+  private async errorFrom(res: Response, fallback: string): Promise<Error> {
+    const statusFallback = STATUS_FALLBACKS[res.status] ?? fallback;
+    const message = await this.readErrorMessage(res, statusFallback);
+    if (res.status === CANCELLED_STATUS) return new GenerationCancelledError();
+    if (res.status === 409 && message.trim().toLowerCase() === "cancelled") {
+      return new GenerationCancelledError();
+    }
+    return new ApiError(message, res.status);
   }
 
   private async readErrorMessage(res: Response, fallback: string): Promise<string> {
@@ -400,7 +529,7 @@ class TTSClient {
       body: JSON.stringify({ model_id: modelId }),
     });
     if (!res.ok) {
-      throw new Error(await this.readErrorMessage(res, "Failed to load model"));
+      throw await this.errorFrom(res, "Failed to load model");
     }
   }
 
@@ -408,7 +537,7 @@ class TTSClient {
     const res = await this.request("/unload-model", {
       method: "POST",
     });
-    if (!res.ok) throw new Error("Failed to unload model");
+    if (!res.ok) throw await this.errorFrom(res, "Failed to unload model");
   }
 
   // ============================================================================
@@ -416,8 +545,7 @@ class TTSClient {
   // ============================================================================
 
   async generateCustomVoice(request: CustomVoiceRequest): Promise<Blob> {
-    const signal = this.createGenerationSignal();
-    try {
+    return this.withGenerationSignal("single", SINGLE_GENERATION_TIMEOUT_MS, async (signal) => {
       const res = await this.request("/generate/custom-voice", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -425,12 +553,10 @@ class TTSClient {
         signal,
       });
       if (!res.ok) {
-        throw new Error(await this.readErrorMessage(res, "Failed to generate audio"));
+        throw await this.errorFrom(res, "Failed to generate audio");
       }
       return res.blob();
-    } finally {
-      this._abortController = null;
-    }
+    });
   }
 
   async generateVoiceClone(
@@ -439,7 +565,6 @@ class TTSClient {
     referenceAudio: File,
     options?: VoiceCloneRequestOptions
   ): Promise<Blob> {
-    const signal = this.createGenerationSignal();
     const formData = new FormData();
     formData.append("text", text);
     formData.append("reference_text", referenceText ?? "");
@@ -454,25 +579,25 @@ class TTSClient {
     if (typeof options?.bit_depth === "number") {
       formData.append("bit_depth", options.bit_depth.toString());
     }
+    if (typeof options?.mp3_bitrate === "number") {
+      formData.append("mp3_bitrate", options.mp3_bitrate.toString());
+    }
 
-    try {
+    return this.withGenerationSignal("single", SINGLE_GENERATION_TIMEOUT_MS, async (signal) => {
       const res = await this.request("/generate/voice-clone", {
         method: "POST",
         body: formData,
         signal,
       });
       if (!res.ok) {
-        throw new Error(await this.readErrorMessage(res, "Failed to generate audio"));
+        throw await this.errorFrom(res, "Failed to generate audio");
       }
       return res.blob();
-    } finally {
-      this._abortController = null;
-    }
+    });
   }
 
   async generateVoiceDesign(request: VoiceDesignRequest): Promise<Blob> {
-    const signal = this.createGenerationSignal();
-    try {
+    return this.withGenerationSignal("single", SINGLE_GENERATION_TIMEOUT_MS, async (signal) => {
       const res = await this.request("/generate/voice-design", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -480,19 +605,16 @@ class TTSClient {
         signal,
       });
       if (!res.ok) {
-        throw new Error(await this.readErrorMessage(res, "Failed to generate audio"));
+        throw await this.errorFrom(res, "Failed to generate audio");
       }
       return res.blob();
-    } finally {
-      this._abortController = null;
-    }
+    });
   }
 
   async generateBatch(request: BatchRequest): Promise<Blob> {
     // No total cap: batch length is proportional to item count, so a fixed
     // budget is always wrong. batchStore's stall watchdog owns liveness here.
-    const signal = this.createGenerationSignal(null);
-    try {
+    return this.withGenerationSignal("batch", null, async (signal) => {
       const res = await this.request("/generate/batch", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -500,12 +622,10 @@ class TTSClient {
         signal,
       });
       if (!res.ok) {
-        throw new Error(await this.readErrorMessage(res, "Failed to generate batch"));
+        throw await this.errorFrom(res, "Failed to generate batch");
       }
       return res.blob();
-    } finally {
-      this._abortController = null;
-    }
+    });
   }
 
   async getBatchProgress(): Promise<BatchProgress> {
@@ -514,9 +634,20 @@ class TTSClient {
     return res.json();
   }
 
-  async cancelBatch(): Promise<void> {
+  /**
+   * Ask the server to stop the running generation or batch.
+   *
+   * Aborting the fetch alone only stops the UI from waiting; the engine would
+   * keep computing and the next request would queue behind it.
+   */
+  async cancelGeneration(): Promise<void> {
     const res = await this.request("/cancel-generation", { method: "POST" });
-    if (!res.ok) throw new Error("Failed to cancel batch");
+    if (!res.ok) throw new Error("Failed to cancel generation");
+  }
+
+  /** Same request as cancelGeneration; kept for the batch store's call sites. */
+  async cancelBatch(): Promise<void> {
+    return this.cancelGeneration();
   }
 
   // ============================================================================
@@ -542,7 +673,7 @@ class TTSClient {
       body: JSON.stringify({ model_size: modelSize }),
     });
     if (!res.ok) {
-      throw new Error(await this.readErrorMessage(res, "Failed to load Whisper model"));
+      throw await this.errorFrom(res, "Failed to load Whisper model");
     }
   }
 
@@ -572,7 +703,7 @@ class TTSClient {
       body: JSON.stringify({ model_key: modelKey }),
     });
     if (!res.ok) {
-      throw new Error(await this.readErrorMessage(res, "Failed to load translation model"));
+      throw await this.errorFrom(res, "Failed to load translation model");
     }
   }
 
@@ -601,7 +732,7 @@ class TTSClient {
       body: formData,
     });
     if (!res.ok) {
-      throw new Error(await this.readErrorMessage(res, "Failed to transcribe audio"));
+      throw await this.errorFrom(res, "Failed to transcribe audio");
     }
     return res.json();
   }
@@ -621,7 +752,7 @@ class TTSClient {
       }),
     });
     if (!res.ok) {
-      throw new Error(await this.readErrorMessage(res, "Failed to translate text"));
+      throw await this.errorFrom(res, "Failed to translate text");
     }
     return res.json();
   }

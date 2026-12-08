@@ -30,6 +30,17 @@
   let isPlaying = $state(false);
   let currentTime = $state(0);
   let duration = $state(0);
+  /** URL currently in the player; each output was fetched and decoded twice before. */
+  let loadedUrl: string | null = null;
+
+  function loadOnce(url: string | undefined) {
+    if (!wavesurfer || !url || url === loadedUrl) return;
+    loadedUrl = url;
+    void Promise.resolve(wavesurfer.load(url)).catch((e) => {
+      console.error('[player] could not load audio:', e);
+      loadedUrl = null;
+    });
+  }
 
   onMount(() => {
     wavesurfer = createWaveSurfer({
@@ -63,9 +74,7 @@
       currentTime = time;
     });
 
-    if (audioUrl) {
-      wavesurfer.load(audioUrl);
-    }
+    loadOnce(audioUrl);
   });
 
   onDestroy(() => {
@@ -74,9 +83,7 @@
 
   // React to audioUrl changes
   $effect(() => {
-    if (wavesurfer && audioUrl) {
-      wavesurfer.load(audioUrl);
-    }
+    loadOnce(audioUrl);
   });
 
   function togglePlay() {
@@ -106,7 +113,7 @@
   <!-- Controls -->
   <div class="flex items-center gap-4">
     <button
-      class="w-10 h-10 flex items-center justify-center rounded-full bg-[var(--color-accent)] text-white hover:bg-[var(--color-accent-hover)] transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+      class="w-10 h-10 flex items-center justify-center rounded-full bg-[var(--color-accent)] text-[var(--color-on-accent)] hover:bg-[var(--color-accent-hover)] transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
       onclick={togglePlay}
       disabled={!audioUrl}
       aria-label={isPlaying ? 'Pause' : 'Play'}

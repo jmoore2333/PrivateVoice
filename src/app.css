@@ -12,13 +12,15 @@
   --color-border-strong: #4a4a4a;
 
   --color-text-primary: #ffffff;
-  --color-text-secondary: #888888;
-  --color-text-muted: #666666;
+  --color-text-secondary: #a0a0a0;
+  --color-text-muted: #949494;
 
   /* Accent Colors */
   --color-accent: #4a9eff;
   --color-accent-hover: #6ab0ff;
   --color-accent-muted: rgba(74, 158, 255, 0.2);
+  /* Text on an accent background. White on #4a9eff is 2.75:1; this is 7.06:1. */
+  --color-on-accent: #0d0d0d;
 
   /* Semantic Colors */
   --color-success: #4ade80;
@@ -65,24 +67,30 @@
   --bg-elevated: #242424;
   --bg-hover: #2a2a2a;
   --text-primary: #ffffff;
-  --text-secondary: #888888;
-  --text-muted: #666666;
+  --text-secondary: #a0a0a0;
+  --text-muted: #949494;
   --border-subtle: #2a2a2a;
   --border-default: #3a3a3a;
   --border-strong: #4a4a4a;
 }
 
-/* Light mode via system preference */
-@media (prefers-color-scheme: light) {
-  :root:not(.dark) {
+/* Light mode. settingsStore.applyTheme sets .light for Theme=Light, and for
+   Theme=System when the OS is in light mode. (This used to be a
+   prefers-color-scheme block only, so Theme=Light stayed dark on a dark OS.)
+   Every text colour here is at least 4.5:1 on every surface (WCAG AA). */
+:root.light {
     /* Primary color variables used by components */
+    --color-accent: #1f6fd1;
+    --color-accent-hover: #1a5fb4;
+    --color-accent-muted: rgba(31, 111, 209, 0.15);
+    --color-on-accent: #ffffff;
     --color-bg-deep: #fafafa;
     --color-bg-surface: #ffffff;
     --color-bg-elevated: #f5f5f5;
     --color-bg-hover: #ebebeb;
     --color-text-primary: #1a1a1a;
-    --color-text-secondary: #666666;
-    --color-text-muted: #888888;
+    --color-text-secondary: #525252;
+    --color-text-muted: #666666;
     --color-border-subtle: #e5e5e5;
     --color-border-default: #d4d4d4;
     --color-border-strong: #a3a3a3;
@@ -92,8 +100,8 @@
     --bg-elevated: #f5f5f5;
     --bg-hover: #ebebeb;
     --text-primary: #1a1a1a;
-    --text-secondary: #666666;
-    --text-muted: #888888;
+    --text-secondary: #525252;
+    --text-muted: #666666;
     --border-subtle: #e5e5e5;
     --border-default: #d4d4d4;
     --border-strong: #a3a3a3;
@@ -102,7 +110,6 @@
     --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.1);
     --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.15);
     --shadow-lg: 0 8px 24px rgba(0, 0, 0, 0.2);
-  }
 }
 
 /* Force dark mode with .dark class */
@@ -113,8 +120,8 @@
   --color-bg-elevated: #242424;
   --color-bg-hover: #2a2a2a;
   --color-text-primary: #ffffff;
-  --color-text-secondary: #888888;
-  --color-text-muted: #666666;
+  --color-text-secondary: #a0a0a0;
+  --color-text-muted: #949494;
   --color-border-subtle: #2a2a2a;
   --color-border-default: #3a3a3a;
   --color-border-strong: #4a4a4a;
@@ -124,8 +131,8 @@
   --bg-elevated: #242424;
   --bg-hover: #2a2a2a;
   --text-primary: #ffffff;
-  --text-secondary: #888888;
-  --text-muted: #666666;
+  --text-secondary: #a0a0a0;
+  --text-muted: #949494;
   --border-subtle: #2a2a2a;
   --border-default: #3a3a3a;
   --border-strong: #4a4a4a;

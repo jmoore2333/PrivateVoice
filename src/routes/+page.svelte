@@ -9,12 +9,14 @@
   import { debugStore } from "$lib/stores/debugStore.svelte";
   import { settingsStore } from "$lib/stores/settingsStore.svelte";
   import { libraryStore } from "$lib/stores/libraryStore.svelte";
-  import { batchStore } from "$lib/stores/batchStore.svelte";
-  import { ttsClient, PRESET_SPEAKERS, type BatchRequest, type Speaker, type SystemInfo } from "$lib/api/ttsClient";
+  import { batchStore, buildBatchItems } from "$lib/stores/batchStore.svelte";
+  import { ttsClient, resolveTtsPort, PRESET_SPEAKERS, type BatchRequest, type Speaker, type SystemInfo } from "$lib/api/ttsClient";
 
   // Layout components
   import Header from "$lib/components/layout/Header.svelte";
   import Workspace from "$lib/components/layout/Workspace.svelte";
+  import ModelLoadBanner from "$lib/components/layout/ModelLoadBanner.svelte";
+  import EngineStoppedBanner from "$lib/components/layout/EngineStoppedBanner.svelte";
 
   // Input panels
   import CustomVoicePanel from "$lib/components/input/CustomVoicePanel.svelte";
@@ -36,6 +38,7 @@
   import HelpPanel from "$lib/components/help/HelpPanel.svelte";
   import { helpStore } from "$lib/stores/helpStore.svelte";
   import { useKeyboardShortcuts } from "$lib/hooks/useKeyboardShortcuts";
+  import { modalDialog } from "$lib/actions/modalDialog";
 
   // Onboarding
   import Welcome from "$lib/components/onboarding/Welcome.svelte";
@@ -46,9 +49,21 @@
 
   // Local state
   let healthInterval: ReturnType<typeof setInterval> | null = null;
+  let healthPollInFlight = false;
   let unlistenStartup: (() => void) | null = null;
   let unlistenLog: (() => void) | null = null;
+  let unlistenExit: (() => void) | null = null;
+  /**
+   * True once the engine has answered for the first time. From then on the
+   * main window stays up: a later crash shows a banner, not the loading screen.
+   */
+  let startupDone = $state(false);
+  /** Set when the engine process exits unexpectedly (Tauri "sidecar-exited"). */
+  let engineStopped = $state<{ code: number | null } | null>(null);
+  let isRestartingEngine = $state(false);
+  let engineRestartError = $state<string | null>(null);
   let libraryOpen = $state(false);
+  let renameTarget = $state<{ id: string; name: string } | null>(null);
   let generationStartTime = $state<number | null>(null);
   let elapsedTime = $state(0);
   let elapsedInterval: ReturnType<typeof setInterval> | null = null;
@@ -90,6 +105,10 @@
       outputPanelRef?.togglePlay();
     },
     onGenerate: () => {
+      // In batch mode the Generate shortcut would start a single take next to
+      // the batch (with whatever text is left in the editor). Batches start
+      // from their own Start button only.
+      if (inBatchMode || batchState.isProcessing) return;
       if (!ttsState.isGenerating && ttsState.text.trim()) {
         handleGenerate();
       }
@@ -102,9 +121,13 @@
     onSwitchMode: (mode) => {
       handleModeChange(mode);
     },
+    // Typing in a dialog must not act on the page behind it.
+    isBlocked: () => overlayOpen,
     onEscape: () => {
-      // Close any open panels in priority order
-      if (libraryOpen) {
+      // Each dialog closes itself on Escape; this is only a fallback.
+      if (renameTarget) {
+        renameTarget = null;
+      } else if (libraryOpen) {
         libraryOpen = false;
       } else if (settingsStore.isOpen) {
         settingsStore.close();
@@ -115,18 +138,36 @@
   });
 
   // Derived state
-  // "checking-models" means the server is up and API-ready — treat as startup complete.
-  // The Tauri sidecar event reliably fires this phase; HTTP polling may lag behind.
-  const isStartupComplete = $derived(
-    appState.startup.phase === "ready" || appState.startup.phase === "checking-models"
-  );
+  // The engine is up and has told us what is loaded. Gating on this (not on a
+  // startup phase string) means a phase the UI does not know cannot stall it.
+  const serverUsable = $derived(startupDone && ttsState.serverConnected);
   const showOnboarding = $derived(!settingsStore.state.hasCompletedOnboarding);
+  /** A modal overlay is open: the main layout is made inert and shortcuts pause. */
+  const overlayOpen = $derived(
+    showOnboarding || libraryOpen || !!renameTarget || settingsStore.isOpen || helpStore.isOpen
+  );
+
+  /**
+   * Why the model cannot be switched now, or null. Loading another model
+   * unloads the current one under any running work: a batch fails and
+   * discards every finished item.
+   */
+  const modelLockedReason = $derived(
+    batchState.isProcessing
+      ? "A batch is running. Wait for it to finish, or cancel it, before switching models."
+      : ttsState.isGenerating
+        ? "Wait for the current generation to finish before switching models."
+        : startupDone && !ttsState.serverConnected
+          ? "The speech engine is not running."
+          : null
+  );
 
   function computeStatus(): 'ready' | 'generating' | 'downloading' | 'loading' | 'error' {
-    if (ttsState.error) return 'error';
+    if (engineStopped || ttsState.error) return 'error';
     if (ttsState.isGenerating) return 'generating';
-    if (ttsState.isLoadingModel) return 'loading';
-    if (appState.download.status !== 'idle') return 'downloading';
+    if (ttsState.isLoadingModel) {
+      return ttsState.modelDownload?.status === 'downloading' ? 'downloading' : 'loading';
+    }
     return 'ready';
   }
 
@@ -212,13 +253,29 @@
     }
   });
 
-  // Auto-load model when server is ready and onboarding was already completed
-  // This handles returning users who already went through onboarding
-  // Respects the autoLoadModel setting (defaults to true)
+  // Settings > Recent Cache Size. Shrinking it revokes the evicted entries' URLs.
+  $effect(() => {
+    libraryStore.setMaxRecent(settingsStore.state.recentCacheSize);
+  });
+
+  let libraryResetError = $state<string | null>(null);
+  async function handleResetDamagedLibrary() {
+    libraryResetError = null;
+    const result = await libraryStore.resetDamagedIndex();
+    if (!result.ok) libraryResetError = result.error;
+  }
+
+  // The ONE place that auto-loads a model: once the engine is up and the
+  // Welcome dialog is closed. Welcome stores the chosen model as the default,
+  // so first launch and later launches take the same path. Before this, the
+  // startup poll and the Welcome dialog each started loads of their own; a
+  // download could begin behind the dialog, and two models could load at once.
+  // After an engine crash nothing is loaded automatically: the load may be
+  // what crashed it.
   let hasAutoLoaded = $state(false);
   $effect(() => {
     if (
-      isStartupComplete &&
+      serverUsable &&
       !showOnboarding &&
       settingsStore.state.autoLoadModel &&
       !ttsState.modelLoaded &&
@@ -252,14 +309,25 @@
     }
   });
 
-  // --- Keep existing lifecycle code from current +page.svelte ---
   onMount(() => {
+    // Settings > Show debug console on startup
+    if (settingsStore.state.showDebugOnStartup) debugStore.show();
+
     listen<{ phase: string; message: string; progress: number }>("sidecar-startup", (event) => {
+      // Only the loading screen shows these. After startup the shell keeps
+      // emitting phases it guesses from log lines; they must not change state.
+      if (startupDone) return;
       const { phase, message, progress } = event.payload;
       appStore.setStartupPhase(phase as StartupPhase, message);
       appStore.setStartupProgress(progress);
     }).then((unlisten) => {
       unlistenStartup = unlisten;
+    });
+
+    listen<{ code: number | null; during_startup: boolean }>("sidecar-exited", (event) => {
+      handleEngineExited(event.payload);
+    }).then((unlisten) => {
+      unlistenExit = unlisten;
     });
 
     listen<{ level: string; message: string; timestamp: string }>("sidecar-log", (event) => {
@@ -272,108 +340,123 @@
   });
 
   onDestroy(() => {
-    if (healthInterval) clearInterval(healthInterval);
+    stopHealthPoll();
     if (unlistenStartup) unlistenStartup();
     if (unlistenLog) unlistenLog();
+    if (unlistenExit) unlistenExit();
     if (elapsedInterval) clearInterval(elapsedInterval);
   });
 
   async function startServer() {
+    stopHealthPoll();
     try {
-      appStore.setStartupPhase("initializing", "Starting Python environment...");
+      if (!startupDone) {
+        appStore.setStartupPhase("initializing", "Starting Python environment...");
+      }
       const accessToken = await invoke<string>("get_tts_access_token");
       ttsClient.setAccessToken(accessToken);
       await invoke("start_tts_server");
-
-      // Attempt an immediate health check to unblock UI even if startup-status is delayed.
-      try {
-        await ttsStore.checkServerHealth();
-      } catch {
-        // Ignore; health polling below will retry.
-      }
-
-      healthInterval = setInterval(async () => {
-        try {
-          let statusPhase: StartupPhase | null = null;
-
-          await ttsClient.health();
-
-          // Ensure serverConnected is set before proceeding
-          if (!ttsState.serverConnected) {
-            await ttsStore.checkServerHealth();
-          }
-
-          if (startupStatusAvailable) {
-            try {
-              const status = await ttsClient.getStartupStatus();
-              appStore.setStartupPhase(status.phase as StartupPhase, status.message);
-              appStore.setStartupProgress(status.progress);
-              statusPhase = status.phase as StartupPhase;
-
-              if (status.phase === "downloading") {
-                const download = await ttsClient.getDownloadProgress();
-                appStore.updateDownloadProgress({
-                  status: download.status,
-                  fileName: download.file_name,
-                  bytesDownloaded: download.bytes_downloaded,
-                  bytesTotal: download.bytes_total,
-                  speedMbps: download.speed_mbps,
-                  eta: download.eta,
-                });
-              }
-            } catch (e) {
-              const statusCode = (e as Error & { status?: number }).status;
-              if (statusCode === 404) {
-                startupStatusAvailable = false;
-                appStore.setStartupPhase("ready", "Server connected");
-                appStore.setStartupProgress(100);
-                statusPhase = "ready";
-              } else {
-                throw e;
-              }
-            }
-          } else {
-            appStore.setStartupPhase("ready", "Server connected");
-            appStore.setStartupProgress(100);
-            statusPhase = "ready";
-          }
-
-          if (ttsState.serverConnected && !hasFetchedSystemInfo) {
-            hasFetchedSystemInfo = true;
-            debugStore.fetchSystemInfo();
-          }
-
-          // "checking-models" means the server is up and waiting for model load —
-          // this is a valid startup-complete state (server is usable).
-          if (statusPhase === "ready" || statusPhase === "checking-models") {
-            if (healthInterval) {
-              clearInterval(healthInterval);
-              healthInterval = null;
-            }
-
-            // Ensure UI reflects ready state
-            if (statusPhase === "checking-models") {
-              appStore.setStartupPhase("ready", "Server connected");
-              appStore.setStartupProgress(100);
-            }
-
-            await ttsStore.refreshModelStatus();
-
-            // Auto-load the recommended model if none is loaded
-            if (settingsStore.state.autoLoadModel && !ttsState.modelLoaded) {
-              const recommended = getRecommendedModel(ttsState.mode);
-              ttsStore.loadModel(recommended);
-            }
-          }
-        } catch (pollErr) {
-          // Server not ready yet — log for diagnostics
-          console.debug("[health-poll] waiting for server:", pollErr);
-        }
-      }, 500);
+      // The shell may have moved the engine off 8765 if another program holds it.
+      ttsClient.setPort(await resolveTtsPort((cmd) => invoke(cmd)));
+      pollUntilConnected();
     } catch (e) {
       console.error("Failed to start TTS server:", e);
-      appStore.setStartupError(`Failed to start server: ${e}`);
+      if (startupDone) {
+        isRestartingEngine = false;
+        engineRestartError = `Restart failed: ${e}`;
+      } else {
+        appStore.setStartupError(`Failed to start server: ${e}`);
+      }
     }
+  }
+
+  function stopHealthPoll() {
+    if (healthInterval) {
+      clearInterval(healthInterval);
+      healthInterval = null;
+    }
+  }
+
+  /**
+   * Poll until the engine answers, then stop. The poll no longer loads
+   * models or tracks their progress; ttsStore.loadModel does both.
+   */
+  function pollUntilConnected() {
+    stopHealthPoll();
+    const tick = async () => {
+      if (healthPollInFlight) return;
+      healthPollInFlight = true;
+      try {
+        if (!startupDone && startupStatusAvailable) {
+          await showServerStartupPhase();
+        }
+        await ttsStore.checkServerHealth();
+        if (ttsState.serverConnected && healthInterval) {
+          stopHealthPoll();
+          handleServerConnected();
+        }
+      } catch (pollErr) {
+        console.debug("[health-poll] waiting for server:", pollErr);
+      } finally {
+        healthPollInFlight = false;
+      }
+    };
+    healthInterval = setInterval(tick, 500);
+    void tick();
+  }
+
+  /** Show the server's own startup phase on the loading screen, if it has one. */
+  async function showServerStartupPhase() {
+    try {
+      const status = await ttsClient.getStartupStatus();
+      appStore.setStartupPhase(status.phase as StartupPhase, status.message);
+      appStore.setStartupProgress(status.progress);
+    } catch (e) {
+      if ((e as Error & { status?: number }).status === 404) {
+        startupStatusAvailable = false;
+      }
+      // Otherwise the engine is not listening yet; the health check decides.
+    }
+  }
+
+  function handleServerConnected() {
+    startupDone = true;
+    engineStopped = null;
+    isRestartingEngine = false;
+    engineRestartError = null;
+    appStore.setStartupPhase("ready", "Server connected");
+    appStore.setStartupProgress(100);
+    if (!hasFetchedSystemInfo) {
+      hasFetchedSystemInfo = true;
+      debugStore.fetchSystemInfo();
+    }
+  }
+
+  /** The engine process exited without being asked to (sidecar-exited). */
+  function handleEngineExited(payload: { code?: number | null; during_startup?: boolean } | null) {
+    const code = typeof payload?.code === "number" ? payload.code : null;
+    console.error(`[engine] stopped unexpectedly (exit code ${code ?? "none"})`);
+    stopHealthPoll();
+    ttsStore.markServerDisconnected();
+    if (!startupDone) {
+      // Still on the loading screen: report it there, with its Retry button.
+      appStore.setStartupError(
+        `The speech engine stopped unexpectedly${code === null ? "" : ` (exit code ${code})`}.`
+      );
+      return;
+    }
+    // Do not auto-load after a restart; loading a model may be what crashed it.
+    hasAutoLoaded = true;
+    isRestartingEngine = false;
+    engineRestartError = null;
+    engineStopped = { code };
+  }
+
+  async function handleRestartEngine() {
+    if (isRestartingEngine) return;
+    isRestartingEngine = true;
+    engineRestartError = null;
+    await startServer();
   }
 
   function handleRetry() {
@@ -407,7 +490,10 @@
       id: crypto.randomUUID(),
       type: isClone ? 'clone' : ttsState.mode === 'voice-design' ? 'design' : 'audio',
       name: ttsState.text.slice(0, 30) + (ttsState.text.length > 30 ? '...' : ''),
-      audioUrl: ttsState.audioUrl!,
+      // The library gives every entry its own object URL from the Blob passed
+      // alongside. Sharing the output player's URL broke every earlier Recent
+      // take as soon as the next generation revoked it.
+      audioUrl: '',
       createdAt: new Date(),
       metadata: {
         speaker: ttsState.speaker,
@@ -427,7 +513,7 @@
 
     // Add to recent library if successful
     if (ttsState.audioBlob && ttsState.audioUrl) {
-      libraryStore.addToRecent(buildLibraryItem());
+      libraryStore.addToRecent(buildLibraryItem(), ttsState.audioBlob);
     }
   }
 
@@ -477,7 +563,6 @@
 
   // Renaming a library item. Until now the Library's Edit control was wired to
   // an `onEdit` prop the drawer never passed, so a default name was permanent.
-  let renameTarget = $state<{ id: string; name: string } | null>(null);
 
   function startRename(id: string) {
     const item =
@@ -488,23 +573,55 @@
   async function commitRename() {
     if (!renameTarget) return;
     const name = renameTarget.name.trim();
-    if (name) await libraryStore.updateItem(renameTarget.id, { name });
+    if (name) {
+      const result = await libraryStore.updateItem(renameTarget.id, { name });
+      if (!result.ok) showSaveNotification(`Rename failed: ${result.error}`, 'error');
+    }
     renameTarget = null;
   }
 
+  /** Every user-initiated model load goes through here. */
+  function requestModelLoad(modelId: string) {
+    if (modelLockedReason) {
+      // The controls are disabled; this guards shortcuts and stale clicks.
+      ttsStore.setError(modelLockedReason);
+      return;
+    }
+    ttsStore.loadModel(modelId);
+  }
+
   function handleLoadVoiceDesignModel() {
-    ttsStore.loadModel(recommendedDesignModelId);
+    requestModelLoad(recommendedDesignModelId);
   }
 
   function handleLoadVoiceCloneModel() {
-    ttsStore.loadModel(recommendedCloneModelId);
+    requestModelLoad(recommendedCloneModelId);
   }
 
   function handleLoadCustomVoiceModel() {
-    ttsStore.loadModel(recommendedCustomModelId);
+    requestModelLoad(recommendedCustomModelId);
+  }
+
+  /** Revoke the reference preview URL; this page owns it once it is handed up. */
+  function releaseReferenceUrl(keep?: string) {
+    if (referenceAudioUrl?.startsWith('blob:') && referenceAudioUrl !== keep) {
+      URL.revokeObjectURL(referenceAudioUrl);
+    }
+  }
+
+  /** Clear in the recorder: the clip must no longer be used or saved with a voice. */
+  function handleReferenceAudioClear() {
+    releaseReferenceUrl();
+    referenceAudioUrl = null;
+    referenceAudioBlob = null;
+    translationText = null;
+    translationError = null;
+    transcriptionError = null;
+    ttsStore.setReferenceAudio(null);
   }
 
   async function handleReferenceAudioChange(blob: Blob, url: string) {
+    releaseReferenceUrl(url);
     referenceAudioBlob = blob;
     referenceAudioUrl = url;
     translationText = null;
@@ -523,6 +640,8 @@
     } else {
       audioFile = new File([blob], 'reference.wav', { type: 'audio/wav' });
     }
+    // Cleared or replaced while converting: do not bring the old clip back.
+    if (referenceAudioBlob !== blob) return;
     ttsStore.setReferenceAudio(audioFile);
   }
 
@@ -617,11 +736,7 @@
     }
 
     ttsStore.setMode('voice-clone');
-    // Release the previous reference preview before replacing it — picking
-    // voices repeatedly would otherwise leak an object URL per click.
-    if (referenceAudioUrl?.startsWith('blob:')) {
-      URL.revokeObjectURL(referenceAudioUrl);
-    }
+    // handleReferenceAudioChange revokes the previous preview URL.
     await handleReferenceAudioChange(referenceBlob, URL.createObjectURL(referenceBlob));
 
     ttsStore.setCloneLowQualityMode(item.metadata?.lowQualityMode ?? false);
@@ -754,7 +869,7 @@
   }
 
   function handleBatchFilenameChange(id: string, value: string) {
-    batchStore.updateOutputFilename(id, value);
+    batchStore.updateOutputName(id, value);
   }
 
   async function encodeFileToBase64(file: File): Promise<string> {
@@ -791,10 +906,9 @@
       seed: localSeed,
       sample_rate: format === "wav" ? settingsStore.state.wavSampleRate : null,
       bit_depth: format === "wav" ? settingsStore.state.wavBitDepth : 16,
-      items: batchState.files.map((file) => ({
-        text: file.text,
-        output_filename: file.outputFilename,
-      })),
+      mp3_bitrate: format === "mp3" ? settingsStore.state.mp3Bitrate ?? 192 : undefined,
+      // Unique, Unicode-safe names with the extension of the format in use now.
+      items: buildBatchItems(batchState.files, format),
     };
 
     if (ttsState.mode === "custom-voice") {
@@ -830,6 +944,20 @@
     batchStore.cancelBatch();
   }
 
+  // Native drag and drop is off for this window (dragDropEnabled: false in
+  // tauri.conf.json), so the batch drop zone gets HTML5 drop events. A file
+  // dropped anywhere else would then navigate the whole webview to that file,
+  // so refuse drops outside the zone. The zone handles its own events first.
+  function refuseStrayDragOver(event: DragEvent) {
+    if (event.defaultPrevented) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "none";
+  }
+
+  function refuseStrayDrop(event: DragEvent) {
+    event.preventDefault();
+  }
+
   function handleBatchModeToggle() {
     if (!batchModeEnabled) {
       batchMode = false;
@@ -838,11 +966,14 @@
     batchMode = !batchMode;
   }
 
-  function handleOnboardingComplete(selectedModel: string) {
-    // Load the selected model after onboarding
-    ttsStore.loadModel(selectedModel);
+  function handleOnboardingComplete(_selectedModel: string) {
+    // Welcome saved the choice as the default model. The auto-load effect
+    // loads it as soon as the engine is ready, which on first launch can be
+    // minutes after this click.
   }
 </script>
+
+<svelte:window ondragover={refuseStrayDragOver} ondrop={refuseStrayDrop} />
 
 <!-- Welcome/Onboarding -->
 {#if showOnboarding}
@@ -850,7 +981,7 @@
 {/if}
 
 <!-- Loading Screen -->
-{#if !isStartupComplete && !ttsState.serverConnected}
+{#if !startupDone}
   <LoadingScreen
     phase={appState.startup.phase}
     message={appState.startup.message}
@@ -863,7 +994,8 @@
 <!-- Main App -->
 <div
   class="h-screen flex flex-col bg-[var(--color-bg-deep)]"
-  class:hidden={!isStartupComplete && !ttsState.serverConnected}
+  class:hidden={!startupDone}
+  inert={overlayOpen}
 >
   <!-- Header -->
   <Header
@@ -872,11 +1004,30 @@
     status={currentStatus}
     statusDetail={ttsState.isGenerating ? `${elapsedTime.toFixed(1)}s` : undefined}
     isLoadingModel={ttsState.isLoadingModel}
+    {modelLockedReason}
     onModeChange={handleModeChange}
-    onModelChange={(modelId) => ttsStore.loadModel(modelId)}
+    onModelChange={requestModelLoad}
     onSettingsClick={() => settingsStore.open()}
     onHelpClick={() => helpStore.open()}
   />
+
+  <!-- The engine process died after startup -->
+  {#if engineStopped}
+    <EngineStoppedBanner
+      code={engineStopped.code}
+      restarting={isRestartingEngine}
+      restartError={engineRestartError}
+      onRestart={handleRestartEngine}
+    />
+  {/if}
+
+  <!-- Model load, with download progress the first time a model is used -->
+  {#if ttsState.isLoadingModel}
+    <ModelLoadBanner
+      modelLabel={getModelLabel(ttsState.loadingModelId ?? '')}
+      download={ttsState.modelDownload}
+    />
+  {/if}
 
   <!-- Error Banner -->
   {#if ttsState.error}
@@ -900,6 +1051,39 @@
         <span class="text-sm text-[var(--color-accent)]">{voiceProfileNotice}</span>
         <button
           onclick={() => voiceProfileNotice = null}
+          class="text-xs text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)]"
+        >
+          Dismiss
+        </button>
+      </div>
+    </div>
+  {/if}
+
+  <!-- Library index could not be read (never overwritten) or was restored from its backup -->
+  {#if libraryStore.loadError}
+    <div class="px-4 py-2 bg-[var(--color-error)]/10 border-b border-[var(--color-error)]/30" role="alert">
+      <div class="flex items-center justify-between gap-4 max-w-4xl mx-auto">
+        <span class="text-sm text-[var(--color-error)]">
+          Your voice library could not be opened, so it is read-only and nothing in it was changed.
+          {libraryResetError ? `(${libraryResetError})` : ''}
+        </span>
+        <button
+          onclick={handleResetDamagedLibrary}
+          class="shrink-0 text-xs text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] underline"
+          title="The unreadable index file is renamed and kept in the library folder; audio files are not touched."
+        >
+          Start a new library index
+        </button>
+      </div>
+    </div>
+  {:else if libraryStore.restoredFromBackup}
+    <div class="px-4 py-2 bg-[var(--color-warning)]/10 border-b border-[var(--color-warning)]/30" role="status">
+      <div class="flex items-center justify-between max-w-4xl mx-auto">
+        <span class="text-sm text-[var(--color-warning)]">
+          Your voice library index was damaged and has been restored from its backup. Changes made just before the problem may be missing.
+        </span>
+        <button
+          onclick={() => libraryStore.dismissRestoreNotice()}
           class="text-xs text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)]"
         >
           Dismiss
@@ -954,6 +1138,7 @@
             modelSupported={customVoiceModelSupported}
             batchMode={inBatchMode}
             modelLoading={ttsState.isLoadingModel}
+            {modelLockedReason}
             recommendedModelLabel={recommendedCustomModelLabel}
             currentModelId={ttsState.modelId}
             isGenerating={ttsState.isGenerating}
@@ -975,9 +1160,11 @@
             bind:seed={localSeed}
             {referenceAudioUrl}
             {referenceAudioBlob}
+            lowQualityMode={ttsState.cloneLowQualityMode}
             modelSupported={voiceCloneModelSupported}
             batchMode={inBatchMode}
             modelLoading={ttsState.isLoadingModel}
+            {modelLockedReason}
             recommendedModelLabel={recommendedCloneModelLabel}
             recommendedModelHint={recommendedCloneHint}
             isGenerating={ttsState.isGenerating}
@@ -996,6 +1183,7 @@
             onLanguageChange={handleLanguageChange}
             onReferenceTextChange={handleReferenceTextChange}
             onReferenceAudioChange={handleReferenceAudioChange}
+            onReferenceAudioClear={handleReferenceAudioClear}
             onAutoTranscribe={handleAutoTranscribe}
             onUseTranslation={handleUseTranslationAsText}
             onTranslateText={handleTranslateInputText}
@@ -1017,6 +1205,7 @@
             modelLoaded={voiceDesignModelLoaded}
             batchMode={inBatchMode}
             modelLoading={ttsState.isLoadingModel}
+            {modelLockedReason}
             recommendedModelLabel={recommendedDesignModelLabel}
             onGenerate={handleGenerate}
             onLoadModel={handleLoadVoiceDesignModel}
@@ -1052,9 +1241,11 @@
             progress={batchState.progress}
             resultsCount={batchState.results.length}
             error={batchState.error}
+            format={settingsStore.state.exportFormat || 'wav'}
             onAddFiles={handleBatchFilesAdded}
             onRemoveFile={handleBatchFileRemove}
-            onOutputFilenameChange={handleBatchFilenameChange}
+            onOutputNameChange={handleBatchFilenameChange}
+            onOutputNameCommit={(id) => batchStore.commitOutputName(id)}
             onStart={handleStartBatch}
             onCancel={handleCancelBatch}
             onDownload={() => batchStore.downloadResults()}
@@ -1097,7 +1288,7 @@
               </span>
               {#if batchState.results.length > 0}
                 <button
-                  class="px-3 py-2 rounded-lg bg-[var(--color-accent)] text-white text-sm font-medium hover:bg-[var(--color-accent-hover)]"
+                  class="px-3 py-2 rounded-lg bg-[var(--color-accent)] text-[var(--color-on-accent)] text-sm font-medium hover:bg-[var(--color-accent-hover)]"
                   onclick={() => batchStore.downloadResults()}
                 >
                   Download ZIP
@@ -1111,6 +1302,7 @@
           bind:this={outputPanelRef}
           audioUrl={ttsState.audioUrl ?? undefined}
           isGenerating={ttsState.isGenerating}
+          isCancelling={ttsState.isCancelling}
           {elapsedTime}
           generatingText={ttsState.text}
           onRegenerate={handleGenerate}
@@ -1127,8 +1319,8 @@
     <div
       class="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg text-sm font-medium shadow-lg transition-all
         {saveNotification.type === 'success'
-          ? 'bg-emerald-500/90 text-white'
-          : 'bg-red-500/90 text-white'}"
+          ? 'bg-emerald-500 text-neutral-950'
+          : 'bg-red-700 text-white'}"
     >
       {saveNotification.message}
     </div>
@@ -1196,15 +1388,20 @@
 <!-- Rename a library item -->
 {#if renameTarget}
   <div class="fixed inset-0 z-[60] flex items-center justify-center bg-black/50">
-    <div class="w-80 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-default)] p-4 space-y-3">
-      <p class="text-sm font-medium text-[var(--color-text-primary)]">Rename</p>
-      <!-- svelte-ignore a11y_autofocus -->
+    <!-- Escape cancels the rename only (the dialog claims it), not the Library behind it. -->
+    <div
+      class="w-80 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-default)] p-4 space-y-3"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="rename-title"
+      use:modalDialog={{ onClose: () => (renameTarget = null), initialFocus: 'input' }}
+    >
+      <h2 id="rename-title" class="text-sm font-medium text-[var(--color-text-primary)]">Rename</h2>
       <input
-        autofocus
+        aria-label="New name"
         bind:value={renameTarget.name}
         onkeydown={(e) => {
           if (e.key === 'Enter') commitRename();
-          if (e.key === 'Escape') renameTarget = null;
         }}
         class="w-full px-3 py-2 rounded-lg bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] text-sm text-[var(--color-text-primary)] focus:outline-none focus:border-[var(--color-accent)]"
       />
@@ -1216,7 +1413,7 @@
           Cancel
         </button>
         <button
-          class="px-3 py-1.5 text-sm rounded-lg bg-[var(--color-accent)] text-white hover:bg-[var(--color-accent-hover)]"
+          class="px-3 py-1.5 text-sm rounded-lg bg-[var(--color-accent)] text-[var(--color-on-accent)] hover:bg-[var(--color-accent-hover)]"
           onclick={commitRename}
         >
           Save

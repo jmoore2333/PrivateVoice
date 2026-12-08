@@ -13,6 +13,8 @@
   } from "$lib/api/ttsClient";
   import { MODEL_OPTIONS } from "$lib/stores/ttsStore.svelte";
   import { debugStore } from "$lib/stores/debugStore.svelte";
+  import { isDefaultExportFolder } from "$lib/utils/exportFile";
+  import { modalDialog } from "$lib/actions/modalDialog";
 
   // Whisper state
   let whisperStatus = $state<WhisperStatus | null>(null);
@@ -198,7 +200,14 @@
 
   const EXPORT_FORMATS = [
     { value: "wav", label: "WAV", description: "Lossless" },
-    { value: "mp3", label: "MP3", description: "Compressed (192kbps)" },
+    { value: "mp3", label: "MP3", description: "Compressed" },
+  ];
+
+  const MP3_BITRATES = [
+    { value: "128", label: "128 kbps" },
+    { value: "192", label: "192 kbps", description: "Default" },
+    { value: "256", label: "256 kbps" },
+    { value: "320", label: "320 kbps" },
   ];
 
   const WAV_SAMPLE_RATES = [
@@ -252,6 +261,14 @@
       (value === "native" ? null : parseInt(value, 10)) as Settings["wavSampleRate"],
     );
   }
+
+  function handleMp3BitrateChange(value: string) {
+    settingsStore.updateSetting("mp3Bitrate", parseInt(value, 10) as Settings["mp3Bitrate"]);
+  }
+
+  // Two-step confirmations for the destructive actions.
+  let confirmingRebuild = $state(false);
+  let confirmingReset = $state(false);
 
   function handleWavBitDepthChange(value: string) {
     settingsStore.updateSetting("wavBitDepth", parseInt(value, 10) as Settings["wavBitDepth"]);
@@ -348,6 +365,7 @@
     class="fixed inset-0 bg-black/60 backdrop-blur-sm z-50"
     onclick={() => settingsStore.close()}
     aria-label="Close settings"
+    tabindex="-1"
   ></button>
 
   <!-- Panel -->
@@ -355,10 +373,14 @@
     class="fixed inset-y-0 right-0 w-full max-w-md z-50
       bg-[var(--color-bg-surface)] border-l border-[var(--color-border-default)]
       shadow-2xl animate-slide-left overflow-y-auto"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="settings-title"
+    use:modalDialog={{ onClose: () => settingsStore.close() }}
   >
     <!-- Header -->
     <div class="sticky top-0 flex items-center justify-between p-4 border-b border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)]">
-      <h2 class="text-lg font-semibold text-[var(--color-text-primary)]">Settings</h2>
+      <h2 id="settings-title" class="text-lg font-semibold text-[var(--color-text-primary)]">Settings</h2>
       <button
         onclick={() => settingsStore.close()}
         class="p-2 rounded-lg text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-bg-hover)] transition-colors"
@@ -400,9 +422,19 @@
             </div>
             <div class="flex items-center gap-2">
               <div class="flex-1 p-3 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-default)] min-w-0">
-                <span class="text-sm text-[var(--color-text-muted)] font-mono truncate block">
-                  {settingsStore.state.exportFolder}
-                </span>
+                {#if isDefaultExportFolder(settingsStore.state.exportFolder)}
+                  <span class="text-sm text-[var(--color-text-muted)] truncate block" data-testid="export-folder">
+                    Documents (default)
+                  </span>
+                {:else}
+                  <span
+                    class="text-sm text-[var(--color-text-muted)] font-mono truncate block"
+                    title={settingsStore.state.exportFolder}
+                    data-testid="export-folder"
+                  >
+                    {settingsStore.state.exportFolder}
+                  </span>
+                {/if}
               </div>
               <button
                 onclick={browseExportFolder}
@@ -415,6 +447,17 @@
                 Browse
               </button>
             </div>
+            {#if !isDefaultExportFolder(settingsStore.state.exportFolder)}
+              <button
+                class="self-start text-xs text-[var(--color-accent)] hover:underline"
+                onclick={() => settingsStore.updateSetting("exportFolder", "")}
+              >
+                Use Documents
+              </button>
+            {/if}
+            <p class="text-xs text-[var(--color-text-muted)]">
+              Where the save dialog opens. You choose the final location each time.
+            </p>
           </div>
 
           <StudioSelect
@@ -437,6 +480,13 @@
               options={WAV_BIT_DEPTHS}
               label="WAV Bit Depth"
               onchange={handleWavBitDepthChange}
+            />
+          {:else}
+            <StudioSelect
+              value={String(settingsStore.state.mp3Bitrate ?? 192)}
+              options={MP3_BITRATES}
+              label="MP3 Bitrate"
+              onchange={handleMp3BitrateChange}
             />
           {/if}
         </div>
@@ -878,12 +928,37 @@
               </button>
               <button
                 class="flex-1 text-xs py-2 rounded-lg border border-[var(--color-accent-red)]/40 text-[var(--color-accent-red)] hover:bg-[var(--color-accent-red)]/10 transition-colors disabled:opacity-50"
-                onclick={() => handleRepairEnvironment(true)}
-                disabled={isRepairingEnv}
+                onclick={() => (confirmingRebuild = true)}
+                disabled={isRepairingEnv || confirmingRebuild}
               >
                 {isRepairingEnv ? 'Rebuilding...' : 'Full rebuild'}
               </button>
             </div>
+            <p class="text-xs text-[var(--color-text-muted)]">
+              Both take effect at the next launch. Downloaded models and your voice library are kept.
+            </p>
+            {#if confirmingRebuild}
+              <div class="p-3 rounded-lg border border-[var(--color-accent-red)]/40 space-y-2" role="group" aria-label="Confirm full rebuild">
+                <p class="text-xs text-[var(--color-text-secondary)]">
+                  Full rebuild deletes the app's Python runtime and reinstalls it the next time PrivateVoice starts,
+                  which downloads several hundred MB again. Downloaded models and your voice library are kept.
+                </p>
+                <div class="flex gap-2">
+                  <button
+                    class="flex-1 text-xs py-2 rounded-lg bg-[var(--color-accent-red)]/15 text-[var(--color-accent-red)] hover:bg-[var(--color-accent-red)]/25"
+                    onclick={() => { confirmingRebuild = false; handleRepairEnvironment(true); }}
+                  >
+                    Rebuild at next launch
+                  </button>
+                  <button
+                    class="flex-1 text-xs py-2 rounded-lg border border-[var(--color-border-default)] text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-hover)]"
+                    onclick={() => (confirmingRebuild = false)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            {/if}
           {:else}
             <div class="p-3 rounded-lg bg-[var(--color-bg-elevated)]">
               <span class="text-sm text-[var(--color-text-muted)]">Loading environment status...</span>
@@ -937,13 +1012,33 @@
         <h3 class="text-xs font-semibold text-[var(--color-text-muted)] uppercase tracking-wider mb-3">
           Danger Zone
         </h3>
-        <StudioButton
-          variant="secondary"
-          onclick={() => settingsStore.resetToDefaults()}
-          class="w-full"
-        >
-          Reset to Defaults
-        </StudioButton>
+        {#if confirmingReset}
+          <div class="p-3 rounded-lg border border-[var(--color-border-default)] space-y-2" role="group" aria-label="Confirm reset">
+            <p class="text-xs text-[var(--color-text-secondary)]">
+              Reset every setting on this page to its default? Your library, models and loaded voice are not affected.
+            </p>
+            <div class="flex gap-2">
+              <StudioButton
+                variant="secondary"
+                onclick={() => { confirmingReset = false; settingsStore.resetToDefaults(); }}
+                class="flex-1"
+              >
+                Reset settings
+              </StudioButton>
+              <StudioButton variant="ghost" onclick={() => (confirmingReset = false)} class="flex-1">
+                Cancel
+              </StudioButton>
+            </div>
+          </div>
+        {:else}
+          <StudioButton
+            variant="secondary"
+            onclick={() => (confirmingReset = true)}
+            class="w-full"
+          >
+            Reset to Defaults
+          </StudioButton>
+        {/if}
       </section>
     </div>
 

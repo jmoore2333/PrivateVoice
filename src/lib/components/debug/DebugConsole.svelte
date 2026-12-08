@@ -28,7 +28,7 @@
   });
 
   function handleRefresh() {
-    debugStore.fetchLogs(100);
+    debugStore.fetchLogs();
     debugStore.fetchSystemInfo();
   }
 

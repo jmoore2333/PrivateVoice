@@ -1,11 +1,14 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, untrack } from 'svelte';
   import WaveSurfer from 'wavesurfer.js';
   import RecordPlugin from 'wavesurfer.js/dist/plugins/record.esm.js';
 
   interface Props {
     onRecordingComplete?: (blob: Blob, url: string) => void;
-    onImport?: (file: File) => void;
+    /** A file was imported; `url` is its object URL, owned by the parent from now on. */
+    onImport?: (file: File, url: string) => void;
+    /** The user cleared the clip; the parent must drop (and revoke) its reference. */
+    onClear?: () => void;
     /**
      * Audio restored from outside the recorder (e.g. a saved voice profile).
      * Without this the waveform stays blank even though the parent holds the
@@ -14,7 +17,7 @@
     restoredAudioUrl?: string | null;
   }
 
-  let { onRecordingComplete, onImport, restoredAudioUrl = null }: Props = $props();
+  let { onRecordingComplete, onImport, onClear, restoredAudioUrl = null }: Props = $props();
 
   let container: HTMLDivElement;
   let wavesurfer: WaveSurfer | null = null;
@@ -545,14 +548,19 @@
       recordedUrl = url;
       hasRecording = true;
       wavesurfer.load(url);
-      onImport?.(file);
+      onImport?.(file, url);
+      // Allow importing the same file again after Clear.
+      target.value = '';
     }
   }
 
   // Show audio the parent restored (saved voice profile) in the waveform.
+  // Only a change of restoredAudioUrl re-runs this (recordedUrl is read
+  // untracked); otherwise Clear, which nulls recordedUrl, immediately reloaded
+  // the clip it had just cleared.
   $effect(() => {
     const url = restoredAudioUrl;
-    if (!url || url === recordedUrl || !wavesurfer) return;
+    if (!url || url === untrack(() => recordedUrl) || !wavesurfer) return;
     recordedUrl = url;
     hasRecording = true;
     wavesurfer.load(url);
@@ -563,6 +571,8 @@
     recordedUrl = null;
     wavesurfer?.empty();
     isPlaying = false;
+    // After the waveform let go of the clip: the parent revokes its URL.
+    onClear?.();
   }
 
   function togglePlayback() {
@@ -637,7 +647,7 @@
   <div class="flex items-center gap-3">
     {#if isRecording}
       <button
-        class="flex items-center gap-2 px-4 py-2 rounded-lg bg-red-500 text-white hover:bg-red-600 transition-colors"
+        class="flex items-center gap-2 px-4 py-2 rounded-lg bg-red-700 text-white hover:bg-red-800 transition-colors"
         onclick={stopRecording}
       >
         <span class="w-3 h-3 rounded-sm bg-white"></span>

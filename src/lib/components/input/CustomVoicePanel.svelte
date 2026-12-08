@@ -35,6 +35,8 @@
      */
     batchMode?: boolean;
     modelLoading?: boolean;
+    /** Why the model cannot be switched now (batch or generation running), or null. */
+    modelLockedReason?: string | null;
     recommendedModelLabel?: string;
     currentModelId?: string | null;
     hasTranslation?: boolean;
@@ -61,6 +63,7 @@
     modelSupported = true,
     batchMode = false,
     modelLoading = false,
+    modelLockedReason = null,
     recommendedModelLabel = "0.6B Custom",
     currentModelId = null,
     hasTranslation = false,
@@ -107,7 +110,8 @@
           {#if onLoadModel}
             <button
               class="mt-2 text-sm text-[var(--color-accent)] hover:underline disabled:opacity-50"
-              disabled={modelLoading}
+              disabled={modelLoading || Boolean(modelLockedReason)}
+              title={modelLockedReason ?? undefined}
               onclick={onLoadModel}
             >
               {modelLoading ? 'Loading model...' : `Load ${recommendedModelLabel}`}
@@ -176,6 +180,7 @@
       <button
         class="w-4 h-4 rounded-full bg-[var(--color-bg-hover)] text-[var(--color-text-muted)] text-xs hover:bg-[var(--color-bg-elevated)]"
         title="Describe how the voice should sound: emotion, pace, emphasis, etc."
+        aria-label="Help: style instruction"
         onclick={() => helpStore.open('custom-voice')}
       >
         ?
@@ -221,7 +226,7 @@
   {#if !batchMode}
     <!-- Generate Button -->
     <button
-      class="w-full py-3 rounded-lg bg-[var(--color-accent)] text-white font-medium hover:bg-[var(--color-accent-hover)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+      class="w-full py-3 rounded-lg bg-[var(--color-accent)] text-[var(--color-on-accent)] font-medium hover:bg-[var(--color-accent-hover)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
       disabled={!text.trim() || isGenerating || modelLoading || !modelSupported}
       onclick={onGenerate}
     >

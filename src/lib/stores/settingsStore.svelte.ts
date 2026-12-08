@@ -7,7 +7,6 @@ export interface Settings {
   defaultModel: string;
   defaultSpeaker: string;
   autoLoadModel: boolean;
-  showWaveform: boolean;
   showDebugOnStartup: boolean;
   stableCustomVoiceLeadIn: boolean;
   stableVoiceDesignLeadIn: boolean;
@@ -16,7 +15,8 @@ export interface Settings {
   exportFormat: "wav" | "mp3";
   wavSampleRate: number | null;
   wavBitDepth: 16 | 24 | 32;
-  wavChannels: 1 | 2;
+  /** kbps for MP3 output; the engine accepts these values only. */
+  mp3Bitrate: 128 | 192 | 256 | 320;
   // Library settings
   recentCacheSize: number;
   // Optional features
@@ -32,16 +32,16 @@ const DEFAULT_SETTINGS: Settings = {
   defaultModel: "0.6b",
   defaultSpeaker: "aiden",
   autoLoadModel: true,
-  showWaveform: true,
   showDebugOnStartup: false,
   stableCustomVoiceLeadIn: true,
   stableVoiceDesignLeadIn: true,
-  // Audio settings
-  exportFolder: "~/Documents/PrivateVoice",
+  // Audio settings. "" means the user's Documents folder. The old default,
+  // "~/Documents/PrivateVoice", was never expanded and is read as "" too.
+  exportFolder: "",
   exportFormat: "wav",
   wavSampleRate: null,
   wavBitDepth: 16,
-  wavChannels: 1,
+  mp3Bitrate: 192,
   // Library settings
   recentCacheSize: 10,
   // Optional features
@@ -92,20 +92,40 @@ function createSettingsStore() {
     }
   }
 
+  let systemThemeQuery: MediaQueryList | null = null;
+
+  /** Follow OS light/dark changes while Theme is "System". */
+  function onSystemThemeChange() {
+    if (state.theme === "system") applyTheme("system");
+  }
+
+  /**
+   * Set exactly one of .light / .dark on <html>. The light colours used to
+   * live only in a prefers-color-scheme block, so Theme=Light did nothing on
+   * a Mac in dark mode.
+   */
   function applyTheme(theme: Settings["theme"]) {
     if (typeof window === "undefined") return;
 
-    const root = document.documentElement;
+    let dark = theme === "dark";
     if (theme === "system") {
-      const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-      root.classList.toggle("dark", prefersDark);
-    } else {
-      root.classList.toggle("dark", theme === "dark");
+      if (!systemThemeQuery && typeof window.matchMedia === "function") {
+        systemThemeQuery = window.matchMedia("(prefers-color-scheme: dark)");
+        systemThemeQuery.addEventListener?.("change", onSystemThemeChange);
+      }
+      dark = systemThemeQuery ? systemThemeQuery.matches : true;
     }
+    const root = document.documentElement;
+    root.classList.toggle("dark", dark);
+    root.classList.toggle("light", !dark);
   }
 
+  /**
+   * Restore default settings. Onboarding is not re-run: resetting used to
+   * reopen the Welcome dialog, which could also swap the loaded model.
+   */
   function resetToDefaults() {
-    state = { ...DEFAULT_SETTINGS };
+    state = { ...DEFAULT_SETTINGS, hasCompletedOnboarding: state.hasCompletedOnboarding };
     saveSettings();
     applyTheme(state.theme);
   }
