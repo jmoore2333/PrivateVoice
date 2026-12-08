@@ -1182,22 +1182,74 @@ fn setup_webkit_permissions(window: &tauri::WebviewWindow) {
     });
 }
 
+/// The bundle identifier, as in tauri.conf.json (a test keeps them in step).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const BUNDLE_IDENTIFIER: &str = "com.privatevoice.desktop";
+
+/// Where tauri-plugin-single-instance 2.4 puts its lock socket on macOS:
+/// `/tmp/<identifier with . and - as _>_si.sock`. /tmp is shared by every
+/// account on the Mac.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn single_instance_socket_path(identifier: &str) -> PathBuf {
+    PathBuf::from(format!("/tmp/{}_si.sock", identifier.replace(['.', '-'], "_")))
+}
+
+/// True when something at `path` belongs to another account.
+///
+/// The plugin connects to that socket and, if anything accepts, exits this
+/// launch silently. Another account (a second user's running PrivateVoice
+/// under fast user switching, or a hostile local user) could therefore stop
+/// this user's app from opening.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn path_owned_by_other_user(path: &Path, my_uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .map(|m| m.uid() != my_uid)
+        .unwrap_or(false)
+}
+
+/// Whether to register the single-instance plugin. On macOS it is skipped
+/// (with a warning) when its fixed /tmp socket belongs to another account, so
+/// this launch opens normally instead of exiting; a second PrivateVoice of
+/// this user then just gets the next free engine port. Windows and Linux use
+/// per-user locks, so the plugin is always used there.
+fn single_instance_lock_usable() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let socket = single_instance_socket_path(BUNDLE_IDENTIFIER);
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        if path_owned_by_other_user(&socket, uid) {
+            eprintln!(
+                "WARNING: {} belongs to another user; single-instance check disabled for this launch",
+                socket.display()
+            );
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let access_token = generate_access_token();
 
     #[allow(unused_mut)]
-    let mut builder = tauri::Builder::default()
-        // Must be registered first. A second launch hands its arguments to the
-        // running instance and exits, instead of starting a second engine (and
-        // reclaiming the first instance's port out from under it).
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    let mut builder = tauri::Builder::default();
+    // Must be registered first. A second launch hands its arguments to the
+    // running instance and exits, instead of starting a second engine (and
+    // reclaiming the first instance's port out from under it).
+    if single_instance_lock_usable() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
                 let _ = window.show();
                 let _ = window.set_focus();
             }
-        }))
+        }));
+    }
+    builder = builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init());
@@ -1292,6 +1344,33 @@ mod tests {
     use std::collections::HashMap;
     use std::ffi::OsStr;
     use std::path::Path;
+
+    #[test]
+    fn single_instance_socket_matches_the_plugin_and_config() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(conf["identifier"], super::BUNDLE_IDENTIFIER);
+        assert_eq!(
+            super::single_instance_socket_path(super::BUNDLE_IDENTIFIER),
+            Path::new("/tmp/com_privatevoice_desktop_si.sock")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_path_of_another_user_is_detected() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("pv-si-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("x.sock");
+        std::fs::write(&f, b"").unwrap();
+        let mine = std::fs::metadata(&f).unwrap().uid();
+        assert!(!super::path_owned_by_other_user(&f, mine));
+        assert!(super::path_owned_by_other_user(&f, mine.wrapping_add(1)));
+        // Nothing there: the plugin may create its own socket.
+        assert!(!super::path_owned_by_other_user(&dir.join("missing"), mine));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn crash_event_payload_is_unchanged() {
