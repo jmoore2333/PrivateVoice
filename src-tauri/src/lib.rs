@@ -773,9 +773,6 @@ fn start_tts_server_blocking(app: tauri::AppHandle) -> Result<String, String> {
         stop_child(&app, child, stdin);
     }
 
-    let port = select_port(&app)?;
-    control.port.store(port, Ordering::SeqCst);
-
     // Keep all Hugging Face artifacts inside app-managed storage.
     let hf_home = env_manager::paths::huggingface_home_dir(&app)?;
     let hf_hub_cache = env_manager::paths::huggingface_hub_cache_dir(&app)?;
@@ -887,6 +884,12 @@ fn start_tts_server_blocking(app: tauri::AppHandle) -> Result<String, String> {
     if control.shutting_down.load(Ordering::SeqCst) {
         return Err("PrivateVoice is shutting down".to_string());
     }
+
+    // Probe the port only now, right before the spawn: first-run setup can
+    // take many minutes, and a port found free before it may be taken by the
+    // time the engine binds. Orphan reclaim still happens before the bind.
+    let port = select_port(&app)?;
+    control.port.store(port, Ordering::SeqCst);
 
     apply_sidecar_env(&mut cmd, port, &access_token, &hf_home, &hf_hub_cache);
     cmd.stdin(Stdio::piped())
