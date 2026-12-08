@@ -602,7 +602,26 @@
     requestModelLoad(recommendedCustomModelId);
   }
 
+  /** Revoke the reference preview URL; this page owns it once it is handed up. */
+  function releaseReferenceUrl(keep?: string) {
+    if (referenceAudioUrl?.startsWith('blob:') && referenceAudioUrl !== keep) {
+      URL.revokeObjectURL(referenceAudioUrl);
+    }
+  }
+
+  /** Clear in the recorder: the clip must no longer be used or saved with a voice. */
+  function handleReferenceAudioClear() {
+    releaseReferenceUrl();
+    referenceAudioUrl = null;
+    referenceAudioBlob = null;
+    translationText = null;
+    translationError = null;
+    transcriptionError = null;
+    ttsStore.setReferenceAudio(null);
+  }
+
   async function handleReferenceAudioChange(blob: Blob, url: string) {
+    releaseReferenceUrl(url);
     referenceAudioBlob = blob;
     referenceAudioUrl = url;
     translationText = null;
@@ -621,6 +640,8 @@
     } else {
       audioFile = new File([blob], 'reference.wav', { type: 'audio/wav' });
     }
+    // Cleared or replaced while converting: do not bring the old clip back.
+    if (referenceAudioBlob !== blob) return;
     ttsStore.setReferenceAudio(audioFile);
   }
 
@@ -715,11 +736,7 @@
     }
 
     ttsStore.setMode('voice-clone');
-    // Release the previous reference preview before replacing it — picking
-    // voices repeatedly would otherwise leak an object URL per click.
-    if (referenceAudioUrl?.startsWith('blob:')) {
-      URL.revokeObjectURL(referenceAudioUrl);
-    }
+    // handleReferenceAudioChange revokes the previous preview URL.
     await handleReferenceAudioChange(referenceBlob, URL.createObjectURL(referenceBlob));
 
     ttsStore.setCloneLowQualityMode(item.metadata?.lowQualityMode ?? false);
@@ -1142,6 +1159,7 @@
             bind:seed={localSeed}
             {referenceAudioUrl}
             {referenceAudioBlob}
+            lowQualityMode={ttsState.cloneLowQualityMode}
             modelSupported={voiceCloneModelSupported}
             batchMode={inBatchMode}
             modelLoading={ttsState.isLoadingModel}
@@ -1164,6 +1182,7 @@
             onLanguageChange={handleLanguageChange}
             onReferenceTextChange={handleReferenceTextChange}
             onReferenceAudioChange={handleReferenceAudioChange}
+            onReferenceAudioClear={handleReferenceAudioClear}
             onAutoTranscribe={handleAutoTranscribe}
             onUseTranslation={handleUseTranslationAsText}
             onTranslateText={handleTranslateInputText}

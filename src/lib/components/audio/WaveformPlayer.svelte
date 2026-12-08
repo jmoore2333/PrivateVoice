@@ -30,6 +30,17 @@
   let isPlaying = $state(false);
   let currentTime = $state(0);
   let duration = $state(0);
+  /** URL currently in the player; each output was fetched and decoded twice before. */
+  let loadedUrl: string | null = null;
+
+  function loadOnce(url: string | undefined) {
+    if (!wavesurfer || !url || url === loadedUrl) return;
+    loadedUrl = url;
+    void Promise.resolve(wavesurfer.load(url)).catch((e) => {
+      console.error('[player] could not load audio:', e);
+      loadedUrl = null;
+    });
+  }
 
   onMount(() => {
     wavesurfer = createWaveSurfer({
@@ -63,9 +74,7 @@
       currentTime = time;
     });
 
-    if (audioUrl) {
-      wavesurfer.load(audioUrl);
-    }
+    loadOnce(audioUrl);
   });
 
   onDestroy(() => {
@@ -74,9 +83,7 @@
 
   // React to audioUrl changes
   $effect(() => {
-    if (wavesurfer && audioUrl) {
-      wavesurfer.load(audioUrl);
-    }
+    loadOnce(audioUrl);
   });
 
   function togglePlay() {

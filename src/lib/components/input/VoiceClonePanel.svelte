@@ -13,6 +13,8 @@
     seed: number | null;
     referenceAudioUrl: string | null;
     referenceAudioBlob: Blob | null;
+    /** Low-quality (x-vector only) mode. The store owns it; this panel only shows and reports it. */
+    lowQualityMode?: boolean;
     isGenerating: boolean;
     /**
      * Batch mode reuses this panel for voice configuration only. The text to
@@ -41,6 +43,7 @@
     onLanguageChange?: (lang: string) => void;
     onReferenceTextChange?: (text: string) => void;
     onReferenceAudioChange?: (blob: Blob, url: string) => void;
+    onReferenceAudioClear?: () => void;
     onAutoTranscribe?: () => void;
     onUseTranslation?: () => void;
     onTranslateText?: () => void;
@@ -56,6 +59,7 @@
     seed = $bindable(),
     referenceAudioUrl,
     referenceAudioBlob,
+    lowQualityMode = false,
     isGenerating,
     batchMode = false,
     elapsedTime = 0,
@@ -78,6 +82,7 @@
     onLanguageChange,
     onReferenceTextChange,
     onReferenceAudioChange,
+    onReferenceAudioClear,
     onAutoTranscribe,
     onUseTranslation,
     onTranslateText,
@@ -86,7 +91,7 @@
     onLoadModel,
   }: Props = $props();
 
-  let lowQualityMode = $state(false);
+  let importError = $state<string | null>(null);
 
   const canGenerate = $derived(
     !!modelSupported &&
@@ -137,14 +142,24 @@
     <AudioRecorder
       restoredAudioUrl={referenceAudioUrl}
       onRecordingComplete={(blob, url) => onReferenceAudioChange?.(blob, url)}
-      onImport={(file) => {
-        const url = URL.createObjectURL(file);
-        file.arrayBuffer().then(buffer => {
-          const blob = new Blob([buffer], { type: file.type });
-          onReferenceAudioChange?.(blob, url);
-        });
+      onClear={() => {
+        importError = null;
+        onReferenceAudioClear?.();
+      }}
+      onImport={(file, url) => {
+        importError = null;
+        file.arrayBuffer().then(
+          (buffer) => onReferenceAudioChange?.(new Blob([buffer], { type: file.type }), url),
+          (e) => {
+            URL.revokeObjectURL(url);
+            importError = `Could not read ${file.name}: ${e instanceof Error ? e.message : String(e)}`;
+          }
+        );
       }}
     />
+    {#if importError}
+      <p class="text-xs text-[var(--color-error)]" role="alert">{importError}</p>
+    {/if}
   </div>
 
   <!-- Step 2: Transcript -->
@@ -239,8 +254,8 @@
     <label class="flex items-start gap-2 text-sm text-[var(--color-text-muted)]">
       <input
         type="checkbox"
-        bind:checked={lowQualityMode}
-        onchange={() => onLowQualityModeChange?.(lowQualityMode)}
+        checked={lowQualityMode}
+        onchange={(e) => onLowQualityModeChange?.(e.currentTarget.checked)}
         class="rounded border-[var(--color-border-default)] mt-0.5"
       />
       <span>
