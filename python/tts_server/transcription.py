@@ -2,34 +2,24 @@
 
 import gc
 import logging
-import os
 import platform
-import tempfile
+import threading
 from dataclasses import dataclass
 from typing import Optional
 
-from .download_tracker import get_download_tracker, create_hf_tqdm_class
+from .audio_io import TRANSCRIPTION_MAX_SECONDS, decode_for_transcription
+from .download_tracker import get_download_tracker
+from .model_registry import WHISPER_MODEL_SPECS, WHISPER_PARAMETERS, resolve_model
 
 logger = logging.getLogger("tts_server")
 
-# CTranslate2-converted model repos on HuggingFace
-WHISPER_MODEL_REPOS = {
-    "tiny": "Systran/faster-whisper-tiny",
-    "base": "Systran/faster-whisper-base",
-    "small": "Systran/faster-whisper-small",
-    "medium": "Systran/faster-whisper-medium",
-    "large-v3": "Systran/faster-whisper-large-v3",
-    "large-v3-turbo": "Systran/faster-whisper-large-v3-turbo",
-}
+# CTranslate2-converted model repos on HuggingFace (pinned in model_registry)
+WHISPER_MODEL_REPOS = {size: spec.repo_id for size, spec in WHISPER_MODEL_SPECS.items()}
 
-# Approximate download sizes in MB for each model
+# Download sizes in MB, from the pinned file sizes
 WHISPER_MODEL_SIZES = {
-    "tiny": {"parameters": "39M", "download_size_mb": 75},
-    "base": {"parameters": "74M", "download_size_mb": 145},
-    "small": {"parameters": "244M", "download_size_mb": 465},
-    "medium": {"parameters": "769M", "download_size_mb": 1500},
-    "large-v3": {"parameters": "1.5B", "download_size_mb": 3100},
-    "large-v3-turbo": {"parameters": "809M", "download_size_mb": 1600},
+    size: {"parameters": WHISPER_PARAMETERS[size], "download_size_mb": spec.download_size_mb}
+    for size, spec in WHISPER_MODEL_SPECS.items()
 }
 
 
@@ -89,75 +79,72 @@ class WhisperModel:
         self.model_size = model_size
         self.model = None  # faster_whisper.WhisperModel instance
         self._loaded = False
+        self._lock = threading.RLock()
 
     @property
     def is_loaded(self) -> bool:
         return self._loaded
 
     def load(self, model_size: Optional[str] = None) -> None:
-        """Load a Whisper model with download progress tracking.
+        """Load a pinned Whisper model.
 
-        Two-phase process (mirrors TTSModel.load):
-        1. Pre-download model files via snapshot_download with progress
-        2. Load the CTranslate2 model from local cache
+        Cached files are verified offline; missing ones are downloaded from
+        the pinned commit. The previous model is unloaded only after the new
+        files are in place, so a failed download keeps it usable.
         """
-        from faster_whisper import WhisperModel as FasterWhisperModel
-        from huggingface_hub import snapshot_download
-
-        if model_size:
-            self.model_size = model_size
-
-        if self.model_size not in WHISPER_MODEL_REPOS:
+        target = model_size or self.model_size
+        spec = WHISPER_MODEL_SPECS.get(target)
+        if spec is None:
             raise ValueError(
-                f"Unknown model size: {self.model_size}. "
+                f"Unknown model size: {target}. "
                 f"Available: {list(WHISPER_MODEL_REPOS.keys())}"
             )
 
-        # Unload existing model first
-        if self._loaded:
-            self.unload()
+        with self._lock:
+            tracker = get_download_tracker()
+            try:
+                local_path = resolve_model(
+                    spec,
+                    on_progress=tracker.set_bytes,
+                    on_download_start=lambda: tracker.start_session(
+                        file_name=spec.label, total_bytes=spec.total_bytes
+                    ),
+                )
+            except Exception as exc:
+                if tracker.is_downloading():
+                    tracker.error(str(exc))
+                raise
+            if tracker.is_downloading():
+                tracker.complete_download()
 
-        repo_id = WHISPER_MODEL_REPOS[self.model_size]
-        device = _get_device()
-        compute_type = _get_compute_type()
+            from faster_whisper import WhisperModel as FasterWhisperModel
 
-        # Phase 1: Download model files with progress tracking
-        tracker = get_download_tracker()
-        tracker.start_session()
+            if self._loaded:
+                self.unload()
 
-        logger.info(f"Downloading Whisper model {repo_id}...")
-        try:
-            local_path = snapshot_download(
-                repo_id=repo_id,
-                tqdm_class=create_hf_tqdm_class(),
+            device = _get_device()
+            compute_type = _get_compute_type()
+            logger.info(f"Loading Whisper {target} on {device} (compute_type={compute_type})...")
+            # A local directory: faster-whisper never contacts the Hub for it.
+            self.model = FasterWhisperModel(
+                str(local_path),
+                device=device,
+                compute_type=compute_type,
             )
-            tracker.complete_download()
-        except Exception:
-            tracker.error(f"Failed to download Whisper model {repo_id}")
-            raise
-
-        # Phase 2: Load the CTranslate2 model from local snapshot
-        logger.info(
-            f"Loading Whisper {self.model_size} on {device} "
-            f"(compute_type={compute_type})..."
-        )
-        self.model = FasterWhisperModel(
-            local_path,
-            device=device,
-            compute_type=compute_type,
-        )
-        self._loaded = True
-        logger.info(f"Whisper {self.model_size} loaded successfully on {device}")
+            self.model_size = target
+            self._loaded = True
+            logger.info(f"Whisper {target} loaded successfully on {device}")
 
     def unload(self) -> None:
         """Unload the Whisper model and free memory."""
-        if self.model is not None:
-            del self.model
-            self.model = None
+        with self._lock:
+            if self.model is not None:
+                del self.model
+                self.model = None
 
-        self._loaded = False
-        gc.collect()
-        logger.info("Whisper model unloaded")
+            self._loaded = False
+            gc.collect()
+            logger.info("Whisper model unloaded")
 
     def transcribe(
         self,
@@ -166,8 +153,12 @@ class WhisperModel:
     ) -> TranscriptionResult:
         """Transcribe audio bytes to text.
 
+        The audio is decoded in memory (WAV, FLAC, Ogg and MP3 via libsndfile;
+        M4A and WebM recordings via PyAV) and handed to faster-whisper as a
+        16 kHz float array, so nothing is written to a temporary file.
+
         Args:
-            audio_bytes: Raw audio file bytes (WAV, MP3, etc. — ffmpeg-supported).
+            audio_bytes: Raw audio file bytes.
             task: Whisper task ("transcribe" or "translate").
 
         Returns:
@@ -183,34 +174,27 @@ class WhisperModel:
                 f"Available: {sorted(VALID_TRANSCRIPTION_TASKS)}"
             )
 
-        # Write to temp file — faster-whisper expects a file path
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-            f.write(audio_bytes)
-            audio_path = f.name
+        samples = decode_for_transcription(audio_bytes, max_seconds=TRANSCRIPTION_MAX_SECONDS)
 
-        try:
+        with self._lock:
+            if not self._loaded or self.model is None:
+                raise RuntimeError("Whisper model not loaded. Call load() first.")
             segments, info = self.model.transcribe(
-                audio_path,
+                samples,
                 beam_size=5,
                 vad_filter=True,
                 task=normalized_task,
             )
 
-            # Collect all segment texts
-            text_parts = []
-            for segment in segments:
-                text_parts.append(segment.text.strip())
+            # Collect all segment texts (decoding happens while iterating)
+            text_parts = [segment.text.strip() for segment in segments]
 
-            full_text = " ".join(text_parts)
-
-            return TranscriptionResult(
-                text=full_text,
-                language=info.language,
-                language_probability=round(info.language_probability, 4),
-                duration_seconds=round(info.duration, 2),
-            )
-        finally:
-            os.unlink(audio_path)
+        return TranscriptionResult(
+            text=" ".join(part for part in text_parts if part),
+            language=info.language,
+            language_probability=round(info.language_probability, 4),
+            duration_seconds=round(info.duration, 2),
+        )
 
 
 # ---------------------------------------------------------------------------

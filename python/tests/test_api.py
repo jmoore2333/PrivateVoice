@@ -15,11 +15,11 @@ from fastapi.testclient import TestClient
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _make_mock_model(*, loaded: bool = False):
+def _make_mock_model(*, loaded: bool = False, model_id: str = "0.6b"):
     """Return a MagicMock that quacks like TTSModel."""
     m = MagicMock()
     type(m).is_loaded = PropertyMock(return_value=loaded)
-    m.model_id = "0.6b"
+    m.model_id = model_id
     m.generate_custom_voice.return_value = (b"fake-wav-data", "audio/wav")
     m.generate_voice_clone.return_value = (b"fake-wav-data", "audio/wav")
     m.generate_voice_design.return_value = (b"fake-wav-data", "audio/wav")
@@ -272,7 +272,7 @@ class TestGenerateCustomVoice:
 
     @patch("tts_server.main.get_model")
     def test_text_too_long(self, mock_get_model):
-        """Text exceeding MAX_TEXT_LENGTH returns 400."""
+        """Text exceeding MAX_TEXT_LENGTH returns 422 (contract C4)."""
         mock_model = _make_mock_model(loaded=True)
         mock_get_model.return_value = mock_model
 
@@ -285,7 +285,7 @@ class TestGenerateCustomVoice:
                 "language": "english",
             },
         )
-        assert resp.status_code == 400
+        assert resp.status_code == 422
         assert "maximum length" in resp.json()["detail"].lower()
 
     @patch("tts_server.main.get_model")
@@ -361,8 +361,8 @@ class TestGenerateVoiceClone:
 
     @patch("tts_server.main.get_model")
     def test_text_too_long(self, mock_get_model):
-        """Returns 400 when text exceeds max length."""
-        mock_model = _make_mock_model(loaded=True)
+        """Returns 422 when text exceeds max length (contract C4)."""
+        mock_model = _make_mock_model(loaded=True, model_id="0.6b-base")
         mock_get_model.return_value = mock_model
 
         client = _get_client()
@@ -377,12 +377,12 @@ class TestGenerateVoiceClone:
             },
             files={"reference_audio": ("ref.wav", b"fake-audio", "audio/wav")},
         )
-        assert resp.status_code == 400
+        assert resp.status_code == 422
 
     @patch("tts_server.main.get_model")
     def test_missing_reference_text_without_x_vector(self, mock_get_model):
         """Returns 400 when reference_text is empty and x_vector_only_mode is off."""
-        mock_model = _make_mock_model(loaded=True)
+        mock_model = _make_mock_model(loaded=True, model_id="0.6b-base")
         mock_get_model.return_value = mock_model
 
         client = _get_client()
@@ -426,7 +426,7 @@ class TestGenerateVoiceDesign:
     @patch("tts_server.main.get_model")
     def test_success(self, mock_get_model):
         """Successful voice design generation returns audio."""
-        mock_model = _make_mock_model(loaded=True)
+        mock_model = _make_mock_model(loaded=True, model_id="1.7b-design")
         mock_get_model.return_value = mock_model
 
         client = _get_client()
@@ -462,24 +462,57 @@ class TestLoadModel:
         data = resp.json()
         assert data["status"] == "loaded"
         assert data["model_id"] == "0.6b"
-        mock_model.load.assert_called_once_with("0.6b")
+        mock_model.load.assert_called_once()
+        assert mock_model.load.call_args.args[0] == "0.6b"
 
     @patch("tts_server.main.get_model")
     def test_load_model_failure(self, mock_get_model, reset_startup_state):
         """Failed model load returns 500."""
         mock_model = _make_mock_model(loaded=False)
-        mock_model.load.side_effect = RuntimeError("Out of memory")
+        mock_model.load.side_effect = RuntimeError("weights at /Users/x are broken")
         mock_get_model.return_value = mock_model
 
         client = _get_client()
         resp = client.post("/load-model", json={"model_id": "1.7b"})
         assert resp.status_code == 500
         # The detail is deliberately generic: internal failure text is logged,
-        # never returned. This test used to assert the raw "Out of memory"
-        # string and went stale when the endpoint was hardened.
+        # never returned.
         detail = resp.json()["detail"]
         assert detail == "Internal server error"
-        assert "Out of memory" not in detail
+        assert "/Users/x" not in detail
+
+    @patch("tts_server.main.get_model")
+    def test_load_model_out_of_memory_returns_503(self, mock_get_model, reset_startup_state):
+        mock_model = _make_mock_model(loaded=False)
+        mock_model.load.side_effect = RuntimeError("MPS backend out of memory")
+        mock_get_model.return_value = mock_model
+
+        resp = _get_client().post("/load-model", json={"model_id": "1.7b"})
+        assert resp.status_code == 503
+        assert "Not enough memory" in resp.json()["detail"]
+
+    @patch("tts_server.main.get_model")
+    def test_load_model_offline_download_returns_503_with_reason(self, mock_get_model, reset_startup_state):
+        from tts_server.model_registry import ModelUnavailableError
+
+        mock_model = _make_mock_model(loaded=False)
+        mock_model.load.side_effect = ModelUnavailableError(
+            "Qwen3-TTS 1.7B is not downloaded yet and the download failed: no internet connection."
+        )
+        mock_get_model.return_value = mock_model
+
+        resp = _get_client().post("/load-model", json={"model_id": "1.7b"})
+        assert resp.status_code == 503
+        assert "not downloaded yet" in resp.json()["detail"]
+
+    @patch("tts_server.main.get_model")
+    def test_load_same_model_again_is_a_no_op(self, mock_get_model, reset_startup_state):
+        mock_model = _make_mock_model(loaded=True, model_id="0.6b")
+        mock_get_model.return_value = mock_model
+
+        resp = _get_client().post("/load-model", json={"model_id": "0.6b"})
+        assert resp.status_code == 200
+        mock_model.load.assert_not_called()
 
 
 class TestUnloadModel:
@@ -620,7 +653,7 @@ class TestMP3Bitrate:
     @patch("tts_server.main.get_model")
     def test_voice_design_bitrate(self, mock_get_model):
         """Voice design passes mp3_bitrate to model."""
-        mock_model = _make_mock_model(loaded=True)
+        mock_model = _make_mock_model(loaded=True, model_id="1.7b-design")
         mock_get_model.return_value = mock_model
 
         client = _get_client()
@@ -659,7 +692,7 @@ class TestMP3Bitrate:
     @patch("tts_server.main.get_model")
     def test_voice_design_stable_lead_in_toggle(self, mock_get_model):
         """Voice design stable_lead_in is passed through to model."""
-        mock_model = _make_mock_model(loaded=True)
+        mock_model = _make_mock_model(loaded=True, model_id="1.7b-design")
         mock_get_model.return_value = mock_model
 
         client = _get_client()
@@ -711,7 +744,7 @@ class TestEmptyTextValidation:
 
     @patch("tts_server.main.get_model")
     def test_voice_clone_whitespace_text(self, mock_get_model):
-        mock_model = _make_mock_model(loaded=True)
+        mock_model = _make_mock_model(loaded=True, model_id="0.6b-base")
         mock_get_model.return_value = mock_model
 
         client = _get_client()
@@ -731,7 +764,7 @@ class TestEmptyTextValidation:
 
     @patch("tts_server.main.get_model")
     def test_voice_design_empty_text(self, mock_get_model):
-        mock_model = _make_mock_model(loaded=True)
+        mock_model = _make_mock_model(loaded=True, model_id="1.7b-design")
         mock_get_model.return_value = mock_model
 
         client = _get_client()
@@ -748,18 +781,11 @@ class TestEmptyTextValidation:
 # ---------------------------------------------------------------------------
 
 class TestVoiceCloneErrorCodes:
-    """Voice clone returns 400 for model compatibility, 500 for real errors."""
+    """One error mapping for every generate route (see main._map_error)."""
 
-    @patch("tts_server.main.get_model")
-    def test_runtime_error_model_compat_returns_400(self, mock_get_model):
-        mock_model = _make_mock_model(loaded=True)
-        mock_model.generate_voice_clone.side_effect = RuntimeError(
-            "Model compatibility error: expected Base model"
-        )
-        mock_get_model.return_value = mock_model
-
+    def _post_clone(self, mock_model):
         client = _get_client()
-        resp = client.post(
+        return client.post(
             "/generate/voice-clone",
             data={
                 "text": "Hello",
@@ -769,49 +795,98 @@ class TestVoiceCloneErrorCodes:
                 "x_vector_only_mode": "false",
             },
             files={"reference_audio": ("ref.wav", b"fake-audio", "audio/wav")},
+        )
+
+    @patch("tts_server.main.get_model")
+    def test_wrong_model_returns_400_before_generating(self, mock_get_model):
+        mock_model = _make_mock_model(loaded=True, model_id="0.6b")
+        mock_get_model.return_value = mock_model
+        resp = self._post_clone(mock_model)
+        assert resp.status_code == 400
+        assert "does not support mode 'voice-clone'" in resp.json()["detail"]
+        mock_model.generate_voice_clone.assert_not_called()
+
+    @patch("tts_server.main.get_model")
+    def test_undecodable_reference_returns_400_with_actionable_detail(self, mock_get_model):
+        from tts_server.audio_io import AudioDecodeError
+
+        mock_model = _make_mock_model(loaded=True, model_id="0.6b-base")
+        mock_model.generate_voice_clone.side_effect = AudioDecodeError(
+            "Could not read the reference audio. Use a WAV, FLAC, Ogg or MP3 file."
+        )
+        mock_get_model.return_value = mock_model
+        resp = self._post_clone(mock_model)
+        assert resp.status_code == 400
+        assert "Use a WAV" in resp.json()["detail"]
+
+    @patch("tts_server.main.get_model")
+    def test_too_long_reference_returns_413(self, mock_get_model):
+        from tts_server.audio_io import AudioDurationError
+
+        mock_model = _make_mock_model(loaded=True, model_id="0.6b-base")
+        mock_model.generate_voice_clone.side_effect = AudioDurationError(
+            "Reference audio is longer than the 60.0 seconds limit. Use a shorter clip.", too_long=True
+        )
+        mock_get_model.return_value = mock_model
+        resp = self._post_clone(mock_model)
+        assert resp.status_code == 413
+        assert "60.0 seconds" in resp.json()["detail"]
+
+    @patch("tts_server.main.get_model")
+    def test_out_of_memory_returns_503_without_internals(self, mock_get_model):
+        mock_model = _make_mock_model(loaded=True, model_id="0.6b-base")
+        mock_model.generate_voice_clone.side_effect = RuntimeError(
+            "MPS backend out of memory (MPS allocated: 9.1 GB) at /Users/someone/x.py"
+        )
+        mock_get_model.return_value = mock_model
+        resp = self._post_clone(mock_model)
+        assert resp.status_code == 503
+        detail = resp.json()["detail"]
+        assert "Not enough memory" in detail
+        assert "/Users/" not in detail
+
+    @patch("tts_server.main.get_model")
+    def test_qwen_value_error_returns_400_first_line(self, mock_get_model):
+        mock_model = _make_mock_model(loaded=True, model_id="0.6b-base")
+        mock_model.generate_voice_clone.side_effect = ValueError(
+            "Unsupported languages: ['klingon']\nSupported: chinese, english, ..."
+        )
+        mock_get_model.return_value = mock_model
+        resp = self._post_clone(mock_model)
+        assert resp.status_code == 400
+        assert resp.json()["detail"] == "Unsupported languages: ['klingon']"
+
+    @patch("tts_server.main.get_model")
+    def test_generic_exception_returns_500_without_internals(self, mock_get_model):
+        mock_model = _make_mock_model(loaded=True, model_id="0.6b-base")
+        mock_model.generate_voice_clone.side_effect = RuntimeError("secret internal path /opt/x")
+        mock_get_model.return_value = mock_model
+        resp = self._post_clone(mock_model)
+        assert resp.status_code == 500
+        assert resp.json()["detail"] == "Internal server error"
+
+    @patch("tts_server.main.get_model")
+    def test_voice_design_runtime_error_text_is_not_returned(self, mock_get_model):
+        mock_model = _make_mock_model(loaded=True, model_id="1.7b-design")
+        mock_model.generate_voice_design.side_effect = RuntimeError("raw torch failure at /Users/me/x.py")
+        mock_get_model.return_value = mock_model
+        resp = _get_client().post(
+            "/generate/voice-design",
+            json={"text": "Hello", "voice_description": "warm"},
+        )
+        assert resp.status_code == 500
+        assert resp.json()["detail"] == "Internal server error"
+
+    @patch("tts_server.main.get_model")
+    def test_voice_design_with_custom_voice_model_returns_400(self, mock_get_model):
+        mock_model = _make_mock_model(loaded=True, model_id="1.7b")
+        mock_get_model.return_value = mock_model
+        resp = _get_client().post(
+            "/generate/voice-design",
+            json={"text": "Hello", "voice_description": "warm"},
         )
         assert resp.status_code == 400
-        assert "Base model" in resp.json()["detail"]
-
-    @patch("tts_server.main.get_model")
-    def test_runtime_error_non_compat_returns_500(self, mock_get_model):
-        mock_model = _make_mock_model(loaded=True)
-        mock_model.generate_voice_clone.side_effect = RuntimeError("CUDA out of memory")
-        mock_get_model.return_value = mock_model
-
-        client = _get_client()
-        resp = client.post(
-            "/generate/voice-clone",
-            data={
-                "text": "Hello",
-                "reference_text": "ref",
-                "language": "english",
-                "format": "wav",
-                "x_vector_only_mode": "false",
-            },
-            files={"reference_audio": ("ref.wav", b"fake-audio", "audio/wav")},
-        )
-        assert resp.status_code == 500
-
-    @patch("tts_server.main.get_model")
-    def test_generic_exception_returns_500(self, mock_get_model):
-        mock_model = _make_mock_model(loaded=True)
-        mock_model.generate_voice_clone.side_effect = Exception("Something went wrong")
-        mock_get_model.return_value = mock_model
-
-        client = _get_client()
-        resp = client.post(
-            "/generate/voice-clone",
-            data={
-                "text": "Hello",
-                "reference_text": "ref",
-                "language": "english",
-                "format": "wav",
-                "x_vector_only_mode": "false",
-            },
-            files={"reference_audio": ("ref.wav", b"fake-audio", "audio/wav")},
-        )
-        assert resp.status_code == 500
+        assert "voice-design" in resp.json()["detail"]
 
 
 # ---------------------------------------------------------------------------

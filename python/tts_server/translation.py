@@ -11,16 +11,21 @@ from typing import Any, Optional
 
 import torch
 
+from .download_tracker import get_download_tracker
+from .model_registry import TRANSLATION_MODEL_SPECS, resolve_model
+
 logger = logging.getLogger("tts_server")
 
 
 TRANSLATION_MODELS = {
-    "nllb-600m": {
-        "model_id": "facebook/nllb-200-distilled-600M",
-        "label": "NLLB Distilled 600M",
+    key: {
+        "model_id": spec.repo_id,
+        "label": spec.label,
         "parameters": "600M",
-        "download_size_mb": 1300,
-    },
+        # From the pinned file sizes: 2.48 GB (the old 1300 MB estimate was wrong).
+        "download_size_mb": spec.download_size_mb,
+    }
+    for key, spec in TRANSLATION_MODEL_SPECS.items()
 }
 
 DEFAULT_TRANSLATION_MODEL_KEY = "nllb-600m"
@@ -38,6 +43,18 @@ LANGUAGE_TO_NLLB = {
     "spanish": "spa_Latn",
     "italian": "ita_Latn",
 }
+
+# Languages written without spaces between sentences.
+_UNSPACED_LANGUAGES = frozenset({"chinese", "japanese"})
+
+# NLLB is a sentence-level model with a 1024-token window. Inputs are split
+# into sentence-aligned chunks of at most this many tokens instead of being
+# silently truncated at 512 tokens (which dropped ~70% of a 2000-character
+# Chinese text).
+MAX_CHUNK_TOKENS = 400
+# Chunks translated per generate() call; bounds peak memory.
+MAX_CHUNKS_PER_BATCH = 8
+_MAX_NEW_TOKENS = 1000
 
 
 @dataclass
@@ -71,18 +88,56 @@ def _normalize_model_key(model_key: Optional[str]) -> str:
     return normalized
 
 
+# Frequent function words and characteristic letters for the Latin-script
+# languages the app supports. A vote is enough to tell them apart in practice;
+# NLLB itself copes with a wrong source tag far better than with being skipped.
+_LATIN_STOPWORDS = {
+    "english": {"the", "and", "is", "are", "was", "were", "of", "to", "in", "that", "it", "with",
+                "for", "you", "this", "have", "be", "not", "on", "at", "but", "they", "we", "i"},
+    "german": {"der", "die", "das", "und", "ist", "nicht", "ein", "eine", "ich", "sie", "es", "mit",
+               "zu", "den", "auf", "von", "für", "sich", "auch", "dem", "wir", "sind", "wie", "aber"},
+    "french": {"le", "la", "les", "et", "est", "une", "des", "du", "pas", "je", "que", "qui", "dans",
+               "pour", "sur", "avec", "ce", "il", "elle", "nous", "vous", "au", "mais", "sont"},
+    "spanish": {"el", "la", "los", "las", "y", "es", "una", "que", "del", "en", "por", "para", "con",
+                "no", "se", "su", "lo", "como", "pero", "está", "muy", "son", "yo", "un"},
+    "portuguese": {"o", "os", "as", "e", "é", "um", "uma", "que", "do", "da", "em", "para", "com",
+                   "não", "se", "por", "mais", "como", "mas", "está", "são", "eu", "você", "no"},
+    "italian": {"il", "lo", "gli", "le", "e", "è", "un", "una", "che", "di", "del", "della", "in",
+                "per", "con", "non", "si", "sono", "ma", "come", "anche", "io", "questo", "molto"},
+}
+_LATIN_LETTERS = {
+    "german": "äöüß",
+    "french": "éèêëàâçœîôùû",
+    "spanish": "ñ¿¡áíóú",
+    "portuguese": "ãõçâêôá",
+    "italian": "àèìòù",
+}
+_WORD_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
+
+
+def _detect_latin_language(text: str) -> str:
+    words = [w.lower() for w in _WORD_RE.findall(text)]
+    lowered = text.lower()
+    scores = {}
+    for language, stopwords in _LATIN_STOPWORDS.items():
+        score = sum(1 for w in words if w in stopwords)
+        score += 2 * sum(lowered.count(ch) for ch in _LATIN_LETTERS.get(language, ""))
+        scores[language] = score
+    best = max(scores, key=lambda lang: (scores[lang], lang == "english"))
+    return best if scores[best] > 0 else "english"
+
+
 def _detect_source_language(text: str) -> str:
-    """Simple script-based source detection for local translation."""
-    if re.search(r"[\uac00-\ud7af]", text):
+    """Script-based detection, with a stopword vote for Latin-script text."""
+    if re.search(r"[가-힯]", text):
         return "korean"
-    if re.search(r"[\u3040-\u30ff]", text):
+    if re.search(r"[぀-ヿ]", text):
         return "japanese"
-    if re.search(r"[\u4e00-\u9fff]", text):
+    if re.search(r"[一-鿿]", text):
         return "chinese"
-    if re.search(r"[\u0400-\u04ff]", text):
+    if re.search(r"[Ѐ-ӿ]", text):
         return "russian"
-    # Latin script default (common case: English prompt -> selected target language)
-    return "english"
+    return _detect_latin_language(text)
 
 
 def _resolve_bos_token_id(tokenizer: Any, language_code: str) -> int:
@@ -113,6 +168,75 @@ def _resolve_bos_token_id(tokenizer: Any, language_code: str) -> int:
     raise RuntimeError(f"Tokenizer cannot resolve target language token: {language_code}")
 
 
+# ---------------------------------------------------------------------------
+# Chunking
+# ---------------------------------------------------------------------------
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…;؟])\s+|(?<=[。！？；])")
+_CLAUSE_SPLIT_RE = re.compile(r"(?<=[,，、:：])\s*")
+
+
+def _count_tokens(tokenizer: Any, text: str) -> int:
+    encoded = tokenizer(text, add_special_tokens=False)
+    ids = encoded["input_ids"] if isinstance(encoded, dict) or hasattr(encoded, "keys") else encoded
+    return len(ids)
+
+
+def _split_sentences(paragraph: str) -> list[str]:
+    return [part.strip() for part in _SENTENCE_SPLIT_RE.split(paragraph) if part and part.strip()]
+
+
+def _split_oversized(piece: str, tokenizer: Any, max_tokens: int) -> list[str]:
+    """Split one sentence that alone exceeds ``max_tokens``."""
+    if _count_tokens(tokenizer, piece) <= max_tokens:
+        return [piece]
+    clauses = [c for c in _CLAUSE_SPLIT_RE.split(piece) if c.strip()]
+    if len(clauses) > 1:
+        out: list[str] = []
+        for clause in clauses:
+            out.extend(_split_oversized(clause, tokenizer, max_tokens))
+        return out
+    words = piece.split()
+    if len(words) > 1:
+        half = len(words) // 2
+        return (_split_oversized(" ".join(words[:half]), tokenizer, max_tokens)
+                + _split_oversized(" ".join(words[half:]), tokenizer, max_tokens))
+    if len(piece) > 1:  # unspaced script: split by characters
+        half = len(piece) // 2
+        return (_split_oversized(piece[:half], tokenizer, max_tokens)
+                + _split_oversized(piece[half:], tokenizer, max_tokens))
+    return [piece]
+
+
+def _chunk_paragraph(paragraph: str, tokenizer: Any, joiner: str,
+                     max_tokens: int = MAX_CHUNK_TOKENS) -> list[str]:
+    pieces: list[str] = []
+    for sentence in _split_sentences(paragraph):
+        pieces.extend(_split_oversized(sentence, tokenizer, max_tokens))
+
+    chunks: list[str] = []
+    current: list[str] = []
+    current_tokens = 0
+    for piece in pieces:
+        tokens = _count_tokens(tokenizer, piece)
+        if current and current_tokens + tokens > max_tokens:
+            chunks.append(joiner.join(current))
+            current, current_tokens = [], 0
+        current.append(piece)
+        current_tokens += tokens
+    if current:
+        chunks.append(joiner.join(current))
+    return chunks
+
+
+def _sequence_length(encoded: Any) -> int:
+    ids = encoded["input_ids"]
+    shape = getattr(ids, "shape", None)
+    if shape is not None and len(shape) >= 2:
+        return int(shape[1])
+    return max((len(row) for row in ids), default=0)
+
+
 class LocalTranslator:
     """Lazy-loaded local translator using a single multilingual NLLB model."""
 
@@ -123,7 +247,7 @@ class LocalTranslator:
         self._model = None
         self._tokenizer = None
         self._loaded = False
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     @property
     def is_loaded(self) -> bool:
@@ -140,14 +264,30 @@ class LocalTranslator:
 
     def load(self, model_key: Optional[str] = None) -> None:
         resolved_model_key = _normalize_model_key(model_key or self.model_key)
-        resolved_model_id = TRANSLATION_MODELS[resolved_model_key]["model_id"]
+        spec = TRANSLATION_MODEL_SPECS[resolved_model_key]
 
-        if self._loaded and self.model_id == resolved_model_id:
+        if self._loaded and self.model_key == resolved_model_key:
             return
 
         with self._lock:
-            if self._loaded and self.model_id == resolved_model_id:
+            if self._loaded and self.model_key == resolved_model_key:
                 return
+
+            tracker = get_download_tracker()
+            try:
+                local_path = resolve_model(
+                    spec,
+                    on_progress=tracker.set_bytes,
+                    on_download_start=lambda: tracker.start_session(
+                        file_name=spec.label, total_bytes=spec.total_bytes
+                    ),
+                )
+            except Exception as exc:
+                if tracker.is_downloading():
+                    tracker.error(str(exc))
+                raise
+            if tracker.is_downloading():
+                tracker.complete_download()
 
             if self._loaded:
                 self._release_model()
@@ -155,12 +295,19 @@ class LocalTranslator:
 
             from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
-            logger.info("Loading translation model: %s", resolved_model_id)
-            self._tokenizer = AutoTokenizer.from_pretrained(resolved_model_id)
-            self._model = AutoModelForSeq2SeqLM.from_pretrained(resolved_model_id)
+            logger.info("Loading translation model: %s", spec.label)
+            # From the verified local directory: transformers then makes no Hub
+            # calls (no model_info for the >100k-vocab tokenizer patch, no
+            # safetensors auto-conversion thread) and works offline.
+            self._tokenizer = AutoTokenizer.from_pretrained(str(local_path), local_files_only=True)
+            self._model = AutoModelForSeq2SeqLM.from_pretrained(
+                str(local_path),
+                local_files_only=True,
+                use_safetensors=False,  # only the pinned, hash-checked .bin
+            )
             self._model.eval()
             self.model_key = resolved_model_key
-            self.model_id = resolved_model_id
+            self.model_id = spec.repo_id
             self._loaded = True
             logger.info("Translation model loaded")
 
@@ -170,6 +317,29 @@ class LocalTranslator:
 
         gc.collect()
         logger.info("Translation model unloaded")
+
+    def _translate_chunks(self, chunks: list[str], forced_bos_token_id: int) -> list[str]:
+        tokenizer = self._tokenizer
+        model = self._model
+        results: list[str] = []
+        for start in range(0, len(chunks), MAX_CHUNKS_PER_BATCH):
+            batch = chunks[start:start + MAX_CHUNKS_PER_BATCH]
+            encoded = tokenizer(
+                batch,
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+                max_length=1024,  # never reached: chunks are <= MAX_CHUNK_TOKENS
+            )
+            input_tokens = _sequence_length(encoded)
+            with torch.no_grad():
+                generated = model.generate(
+                    **encoded,
+                    forced_bos_token_id=forced_bos_token_id,
+                    max_new_tokens=min(_MAX_NEW_TOKENS, 2 * input_tokens + 16),
+                )
+            results.extend(item.strip() for item in tokenizer.batch_decode(generated, skip_special_tokens=True))
+        return results
 
     def translate_text(
         self,
@@ -184,42 +354,38 @@ class LocalTranslator:
         if target == "auto":
             raise ValueError("Target language cannot be Auto")
 
-        source = _normalize_language(source_language)
-        if source == "auto":
-            source = _detect_source_language(text)
+        requested_source = _normalize_language(source_language)
+        source = requested_source if requested_source != "auto" else _detect_source_language(text)
 
-        if source == target:
+        # Skip the model only when the user said the text is already in the
+        # target language. A detected match may be a misdetection.
+        if requested_source != "auto" and source == target:
             return TranslationResult(
                 text=text.strip(),
                 source_language=source,
                 target_language=target,
             )
 
-        if not self._loaded or self._model is None or self._tokenizer is None:
-            raise RuntimeError("Translation model not loaded")
+        with self._lock:
+            if not self._loaded or self._model is None or self._tokenizer is None:
+                raise RuntimeError("Translation model not loaded")
 
-        tokenizer = self._tokenizer
-        model = self._model
+            tokenizer = self._tokenizer
+            tokenizer.src_lang = LANGUAGE_TO_NLLB[source]
+            forced_bos = _resolve_bos_token_id(tokenizer, LANGUAGE_TO_NLLB[target])
+            source_joiner = "" if source in _UNSPACED_LANGUAGES else " "
+            target_joiner = "" if target in _UNSPACED_LANGUAGES else " "
 
-        tokenizer.src_lang = LANGUAGE_TO_NLLB[source]
-        encoded = tokenizer(
-            text,
-            return_tensors="pt",
-            truncation=True,
-            max_length=512,
-        )
+            translated_lines = []
+            for line in text.strip().split("\n"):
+                if not line.strip():
+                    translated_lines.append("")
+                    continue
+                chunks = _chunk_paragraph(line.strip(), tokenizer, source_joiner)
+                outputs = self._translate_chunks(chunks, forced_bos)
+                translated_lines.append(target_joiner.join(o for o in outputs if o))
 
-        with torch.no_grad():
-            generated = model.generate(
-                **encoded,
-                forced_bos_token_id=_resolve_bos_token_id(
-                    tokenizer,
-                    LANGUAGE_TO_NLLB[target],
-                ),
-                max_new_tokens=512,
-            )
-
-        translated = tokenizer.batch_decode(generated, skip_special_tokens=True)[0].strip()
+        translated = "\n".join(translated_lines).strip()
         if not translated:
             translated = text.strip()
 

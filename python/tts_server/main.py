@@ -4,14 +4,14 @@ import asyncio
 import base64
 import binascii
 import hmac
-import io
 import logging
 import os
 import platform
 import re
 import signal
 import sys
-import threading
+import tempfile
+import unicodedata
 import zipfile
 
 # Ignore SIGPIPE to prevent broken pipe crashes during stdout writes
@@ -32,20 +32,36 @@ os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 import torch
 from contextlib import asynccontextmanager
-from typing import Optional, List
+from typing import Any, Callable, Iterator, List, Optional
 
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from . import __version__
-from .inference import get_model, PRESET_SPEAKERS, MODEL_IDS, request_cancel, clear_cancel, is_cancelled
+from .audio_io import (
+    AudioDecodeError,
+    AudioDurationError,
+    REFERENCE_MAX_SECONDS,
+    TRANSCRIPTION_MAX_SECONDS,
+)
+from .inference import (
+    get_model,
+    PRESET_SPEAKERS,
+    MODEL_IDS,
+    MODEL_CAPABILITIES,
+    ModelCompatibilityError,
+    ModelNotLoadedError,
+)
 from .device import (
     get_device_config, get_memory_info, check_memory_for_model, clear_cache,
     MODEL_MEMORY_REQUIREMENTS, SUPPORTED_MP3_BITRATES,
 )
-from .download_tracker import get_download_tracker, DownloadProgress
+from .download_tracker import get_download_tracker
+from .model_registry import ModelIntegrityError, ModelRegistryError, ModelUnavailableError
+from .operations import ModelGate, Operation, OperationBusy, OperationCancelled
 from .transcription import (
     get_whisper_model, WHISPER_MODEL_REPOS, WHISPER_MODEL_SIZES,
 )
@@ -55,10 +71,57 @@ from .translation import (
     DEFAULT_TRANSLATION_MODEL_KEY,
 )
 from .speaker_data import get_speakers_dict, SUPPORTED_LANGUAGES
-from .log_handler import setup_logging, get_log_buffer, get_logger
+from .log_handler import setup_logging, get_log_buffer
 
 # Setup structured logging
 logger = setup_logging()
+
+
+# ============================================================================
+# Limits (contract C4). Reported in the docs; keep them in sync.
+# ============================================================================
+
+MAX_TEXT_LENGTH = 2000            # characters per generation / batch item / translation
+MAX_INSTRUCTION_LENGTH = 500      # custom-voice style instruction
+MAX_VOICE_DESCRIPTION_LENGTH = 1000
+MAX_REFERENCE_TEXT_LENGTH = 2000  # voice-clone transcript
+MAX_BATCH_ITEMS = 200
+MAX_BATCH_TOTAL_CHARS = 200_000
+MAX_AUDIO_SIZE = 50 * 1024 * 1024  # bytes per uploaded audio file (413 above)
+
+# Request-body ceilings, enforced while the body streams in (before parsing).
+_MULTIPART_OVERHEAD = 1024 * 1024
+_UPLOAD_BODY_LIMITS = {
+    "/generate/voice-clone": MAX_AUDIO_SIZE + _MULTIPART_OVERHEAD,
+    "/transcribe": MAX_AUDIO_SIZE + _MULTIPART_OVERHEAD,
+    # base64 reference (4/3 of the audio) plus up to 200 items of text.
+    "/generate/batch": (MAX_AUDIO_SIZE * 4) // 3 + 8 * 1024 * 1024,
+}
+_DEFAULT_BODY_LIMIT = 2 * 1024 * 1024
+
+# Cancelled generations answer with this status and {"detail": "cancelled"}.
+CANCELLED_STATUS = 499
+
+INTERNAL_ERROR_DETAIL = "Internal server error"
+OUT_OF_MEMORY_DETAIL = (
+    "Not enough memory to finish. Try shorter text, the 0.6B model, "
+    "or close other apps and try again."
+)
+
+SUPPORTED_FORMATS = ("wav", "mp3")
+SUPPORTED_SAMPLE_RATES = (8000, 16000, 22050, 24000, 44100, 48000)
+SUPPORTED_BIT_DEPTHS = (16, 24, 32)
+SUPPORTED_BATCH_MODES = ("custom-voice", "voice-clone", "voice-design")
+
+# Batch ZIP entry names
+MAX_OUTPUT_STEM_LENGTH = 120
+_UNSAFE_FILENAME_CHARS = re.compile(r'[\x00-\x1f\x7f/\\:*?"<>|]')
+_WINDOWS_RESERVED_STEMS = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+_AUDIO_EXTENSIONS = (".wav", ".mp3")
 
 
 # ============================================================================
@@ -79,24 +142,6 @@ class ModelStatusResponse(BaseModel):
 
 class LoadModelRequest(BaseModel):
     model_id: str = "0.6b"
-
-
-MAX_TEXT_LENGTH = 2000
-MAX_AUDIO_SIZE = 50 * 1024 * 1024  # 50 MB
-INTERNAL_ERROR_DETAIL = "Internal server error"
-
-
-SUPPORTED_FORMATS = ("wav", "mp3")
-SUPPORTED_SAMPLE_RATES = (8000, 16000, 22050, 24000, 44100, 48000)
-SUPPORTED_BIT_DEPTHS = (16, 24, 32)
-SUPPORTED_BATCH_MODES = ("custom-voice", "voice-clone", "voice-design")
-MODEL_CAPABILITIES: dict[str, tuple[str, ...]] = {
-    "0.6b": ("custom-voice",),
-    "1.7b": ("custom-voice",),
-    "0.6b-base": ("voice-clone",),
-    "1.7b-base": ("voice-clone",),
-    "1.7b-design": ("voice-design",),
-}
 
 
 class CustomVoiceRequest(BaseModel):
@@ -147,6 +192,10 @@ class BatchRequest(BaseModel):
     items: List[BatchItem]
 
 
+class CancelRequest(BaseModel):
+    generation_id: Optional[str] = None
+
+
 class StartupStatusResponse(BaseModel):
     phase: str
     message: str
@@ -160,6 +209,9 @@ class DownloadProgressResponse(BaseModel):
     bytes_total: int
     speed_mbps: float
     eta: float
+    # Contract C5 aliases (0 when unknown)
+    downloaded_bytes: int = 0
+    total_bytes: int = 0
 
 
 class BatchProgressResponse(BaseModel):
@@ -282,6 +334,8 @@ class BatchProgressState:
     """Track the progress of the currently running batch job."""
 
     def __init__(self):
+        import threading
+
         self._lock = threading.Lock()
         self.total = 0
         self.completed = 0
@@ -320,6 +374,104 @@ class BatchProgressState:
 _batch_progress = BatchProgressState()
 
 
+# ============================================================================
+# The model gate (contract C4): one generation / batch / model load / unload /
+# transcription / translation at a time, across all three model families, so
+# two heavy jobs never share the GPU or RAM. A conflicting request gets 409.
+# ============================================================================
+
+_gate = ModelGate(
+    "models",
+    busy_messages={
+        "generation": "A generation is already running. Wait for it to finish or cancel it.",
+        "batch": "A batch is running. Wait for it to finish or cancel it first.",
+        "load": "A model is loading. Try again when it has finished.",
+        "unload": "A model is being unloaded. Try again in a moment.",
+        "transcription": "A transcription is running. Try again when it has finished.",
+        "translation": "A translation is running. Try again when it has finished.",
+    },
+)
+
+
+def get_gate() -> ModelGate:
+    return _gate
+
+
+def _busy(exc: OperationBusy) -> HTTPException:
+    return HTTPException(status_code=409, detail=exc.detail)
+
+
+def _cancelled_response() -> JSONResponse:
+    return JSONResponse(status_code=CANCELLED_STATUS, content={"detail": "cancelled"})
+
+
+def _is_out_of_memory(exc: BaseException) -> bool:
+    oom_type = getattr(torch, "OutOfMemoryError", None)
+    if isinstance(oom_type, type) and isinstance(exc, oom_type):
+        return True
+    if isinstance(exc, MemoryError):
+        return True
+    return "out of memory" in str(exc).lower()
+
+
+def log_failure(what: str, exc: BaseException) -> None:
+    """Log a failure with its stack but, in release, without the exception text.
+
+    Exception messages can quote user input (a tokenizer or language error
+    repeating the text), and /logs and the Debug console must never show user
+    content. The frames (file, line, code) are kept for debugging; dev builds
+    also keep the message.
+    """
+    import traceback
+
+    if _is_dev:
+        logger.error("%s failed", what, exc_info=(type(exc), exc, exc.__traceback__))
+        return
+    frames = "".join(traceback.format_tb(exc.__traceback__)).rstrip()
+    cause = exc.__cause__ or exc.__context__
+    chain = f" (caused by {type(cause).__name__})" if cause is not None else ""
+    logger.error("%s failed: %s%s\nTraceback (most recent call last):\n%s",
+                 what, type(exc).__name__, chain, frames)
+
+
+def _first_line(message: str, limit: int = 200) -> str:
+    lines = str(message).strip().splitlines()
+    return (lines[0] if lines else "").strip()[:limit]
+
+
+def _map_error(exc: BaseException, what: str) -> HTTPException:
+    """One mapping from internal errors to HTTP statuses for every route.
+
+    400: the request cannot work as sent (bad audio, wrong model for the mode,
+         invalid option); the detail says why.
+    413: uploaded audio too long; 503: out of memory or a model that cannot be
+    downloaded now; 500: anything else, with a generic detail. Internal
+    exception text is only ever logged, never returned, for 500s.
+    """
+    if isinstance(exc, HTTPException):
+        return exc
+    if isinstance(exc, AudioDurationError):
+        return HTTPException(status_code=413 if exc.too_long else 400, detail=str(exc))
+    if isinstance(exc, AudioDecodeError):
+        return HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, (ModelCompatibilityError, ModelNotLoadedError)):
+        return HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, ModelUnavailableError):
+        return HTTPException(status_code=503, detail=str(exc))
+    if isinstance(exc, ModelRegistryError):  # integrity / rejected config
+        return HTTPException(status_code=500, detail=str(exc))
+    if _is_out_of_memory(exc):
+        logger.error("%s failed: out of memory", what)
+        return HTTPException(status_code=503, detail=OUT_OF_MEMORY_DETAIL)
+    if isinstance(exc, ValueError):
+        # Raised by the model call or option validation (unknown speaker or
+        # language); qwen_tts messages are multi-line, keep the first line.
+        logger.warning("%s rejected: %s", what, type(exc).__name__)
+        return HTTPException(status_code=400, detail=_first_line(str(exc)) or "Invalid request")
+    log_failure(what, exc)
+    return HTTPException(status_code=500, detail=INTERNAL_ERROR_DETAIL)
+
+
 def validate_audio_format_options(sample_rate: Optional[int], bit_depth: int) -> None:
     if sample_rate is not None and sample_rate not in SUPPORTED_SAMPLE_RATES:
         raise HTTPException(
@@ -348,38 +500,113 @@ def validate_model_supports_mode(model_id: str, mode: str) -> None:
         )
 
 
+def _require_loaded_for(model, mode: str) -> None:
+    if not model.is_loaded:
+        raise HTTPException(status_code=400, detail="Model not loaded")
+    validate_model_supports_mode(model.model_id, mode)
+
+
+def _check_text(text: str, *, label: str = "Text", limit: int = MAX_TEXT_LENGTH) -> None:
+    if not text or not text.strip():
+        raise HTTPException(status_code=400, detail=f"{label} cannot be empty")
+    if len(text) > limit:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{label} exceeds maximum length of {limit} characters",
+        )
+
+
+def _check_optional_text(text: str, *, label: str, limit: int) -> None:
+    if text and len(text) > limit:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{label} exceeds maximum length of {limit} characters",
+        )
+
+
+def _normalize_output(fmt: str, bitrate: int) -> tuple[str, int]:
+    fmt = fmt if fmt in SUPPORTED_FORMATS else "wav"
+    bitrate = bitrate if bitrate in SUPPORTED_MP3_BITRATES else 192
+    return fmt, bitrate
+
+
 def reclaim_device_memory(model) -> None:
-    """Best-effort device cache reclaim between batch items.
+    """Best-effort device cache reclaim after a generation or batch item.
 
-    Single generation returns the process to idle between requests; a batch does
-    not, so a long run accumulates device memory that no single-generation test
-    would ever surface (issue #13 ran seven long voice-clone items back to back).
-
-    Every step is guarded: a cleanup failure must never fail a batch that has
-    otherwise succeeded.
+    The MPS caching allocator otherwise keeps the KV-cache blocks of the last
+    take (gigabytes for long text) until the model is unloaded. Every step is
+    guarded: a cleanup failure must never fail a request that has otherwise
+    succeeded.
     """
     device = getattr(getattr(model, "config", None), "device", None)
     if not device:
         return
     try:
         clear_cache(device)
-    except Exception as e:  # pragma: no cover - never fail a batch on cleanup
+    except Exception as e:  # pragma: no cover - never fail a request on cleanup
         logger.debug("Could not reclaim device memory: %s", e)
 
 
+# ----------------------------------------------------------------------------
+# Batch output names
+# ----------------------------------------------------------------------------
+
 def sanitize_output_filename(name: str, fallback: str) -> str:
-    candidate = os.path.basename((name or "").strip()) or fallback
-    candidate = re.sub(r"[^A-Za-z0-9._-]", "_", candidate)
-    if candidate in {"", ".", ".."}:
+    """Make one ZIP entry name safe on macOS, Windows and Linux.
+
+    Unicode letters and digits are kept (第一章, Résumé). Only characters that
+    are unsafe in paths are replaced: both slashes, ':', '*', '?', '"', '<',
+    '>', '|' and control characters. Leading dots and trailing dots/spaces are
+    stripped and Windows reserved names (CON, COM1, ...) are prefixed.
+    """
+    candidate = unicodedata.normalize("NFC", name or "").strip()
+    # Drop any directory part, whichever separator it uses.
+    candidate = re.split(r"[/\\]", candidate)[-1]
+    candidate = _UNSAFE_FILENAME_CHARS.sub("_", candidate)
+    candidate = candidate.lstrip(". ").rstrip(". ")
+    # Nothing recognisable left (empty, or only punctuation): use item_N.
+    if not any(ch.isalnum() for ch in candidate):
         return fallback
+    stem = candidate.split(".", 1)[0]
+    if stem.upper() in _WINDOWS_RESERVED_STEMS:
+        candidate = "_" + candidate
     return candidate
 
 
 def ensure_extension(filename: str, fmt: str) -> str:
+    """Give ``filename`` the extension of ``fmt``, replacing a .wav/.mp3 one."""
     ext = ".mp3" if fmt == "mp3" else ".wav"
-    if filename.lower().endswith(ext):
-        return filename
-    return f"{filename}{ext}"
+    stem = filename
+    lowered = filename.lower()
+    for known in _AUDIO_EXTENSIONS:
+        if lowered.endswith(known) and len(filename) > len(known):
+            stem = filename[: -len(known)]
+            break
+    stem = stem[:MAX_OUTPUT_STEM_LENGTH].rstrip(". ") or "item"
+    return f"{stem}{ext}"
+
+
+def unique_output_name(filename: str, used: set[str]) -> str:
+    """De-duplicate case-insensitively (APFS and NTFS ignore case): 'a (2).wav'."""
+    stem, dot, ext = filename.rpartition(".")
+    if not dot:
+        stem, ext = filename, ""
+    candidate = filename
+    counter = 2
+    while candidate.casefold() in used:
+        candidate = f"{stem} ({counter}).{ext}" if ext else f"{stem} ({counter})"
+        counter += 1
+    used.add(candidate.casefold())
+    return candidate
+
+
+def build_output_names(items: List[BatchItem], fmt: str) -> list[str]:
+    used: set[str] = set()
+    names = []
+    for index, item in enumerate(items, start=1):
+        safe = sanitize_output_filename(item.output_filename, f"item_{index}")
+        names.append(unique_output_name(ensure_extension(safe, fmt), used))
+    return names
 
 
 def decode_reference_audio(data: Optional[str]) -> bytes:
@@ -388,21 +615,55 @@ def decode_reference_audio(data: Optional[str]) -> bytes:
             status_code=400,
             detail="reference_audio_base64 is required for voice-clone batch mode",
         )
+    # Reject before decoding: base64 is 4/3 of the audio size.
+    if len(data) > (MAX_AUDIO_SIZE * 4) // 3 + 4:
+        raise HTTPException(status_code=413, detail=_audio_too_large_detail("Reference audio"))
     try:
         decoded = base64.b64decode(data, validate=True)
-    except binascii.Error as e:
-        raise HTTPException(status_code=400, detail=f"Invalid reference_audio_base64: {e}") from e
+    except (binascii.Error, ValueError) as e:
+        raise HTTPException(status_code=400, detail="Invalid reference_audio_base64: not valid base64") from e
     if len(decoded) > MAX_AUDIO_SIZE:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Reference audio exceeds maximum size of {MAX_AUDIO_SIZE // (1024 * 1024)} MB",
-        )
+        raise HTTPException(status_code=413, detail=_audio_too_large_detail("Reference audio"))
     return decoded
+
+
+def _audio_too_large_detail(label: str) -> str:
+    return f"{label} exceeds the maximum size of {MAX_AUDIO_SIZE // (1024 * 1024)} MB"
+
+
+async def read_upload_limited(upload: UploadFile, label: str) -> bytes:
+    """Read an upload in chunks, stopping with 413 as soon as it is too big."""
+    size = getattr(upload, "size", None)
+    if size is not None and size > MAX_AUDIO_SIZE:
+        raise HTTPException(status_code=413, detail=_audio_too_large_detail(label))
+    chunks = []
+    total = 0
+    while True:
+        chunk = await upload.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_AUDIO_SIZE:
+            raise HTTPException(status_code=413, detail=_audio_too_large_detail(label))
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 # ============================================================================
 # FastAPI App
 # ============================================================================
+
+def _unload_everything() -> None:
+    model = get_model()
+    if model.is_loaded:
+        model.unload()
+    whisper = get_whisper_model()
+    if whisper.is_loaded:
+        whisper.unload()
+    translator = get_local_translator()
+    if translator.is_loaded:
+        translator.unload()
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -417,23 +678,40 @@ async def lifespan(app: FastAPI):
 
     # Cleanup on shutdown
     logger.info("TTS Server shutting down...")
-    model = get_model()
-    if model.is_loaded:
-        model.unload()
-    whisper = get_whisper_model()
-    if whisper.is_loaded:
-        whisper.unload()
-    translator = get_local_translator()
-    if translator.is_loaded:
-        translator.unload()
+    _gate.cancel_all()
+    try:
+        _unload_everything()
+    except Exception:  # pragma: no cover - best effort at exit
+        logger.warning("Model cleanup at shutdown failed")
 
 
-_is_dev = os.environ.get("TTS_SERVER_DEV", "false").lower() == "true"
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes")
+
+
+_is_dev = _env_flag("TTS_SERVER_DEV")
 _access_token = os.environ.get("TTS_ACCESS_TOKEN", "").strip()
+_access_token_bytes = _access_token.encode("utf-8")
 _auth_enabled = bool(_access_token)
 
 if not _auth_enabled and not _is_dev:
     raise RuntimeError("Missing TTS_ACCESS_TOKEN. Refusing to start without API authentication.")
+
+
+def resolve_bind_host() -> str:
+    """127.0.0.1 always, except in dev where TTS_HOST/TTS_SERVER_HOST may override.
+
+    A release sidecar must never listen beyond loopback, whatever environment
+    it inherited (launchctl setenv, a LaunchAgent, a shell).
+    """
+    if not _is_dev:
+        return "127.0.0.1"
+    return (
+        os.environ.get("TTS_HOST", "").strip()
+        or os.environ.get("TTS_SERVER_HOST", "").strip()
+        or "127.0.0.1"
+    )
+
 
 app = FastAPI(
     title="PrivateVoice Server",
@@ -442,6 +720,7 @@ app = FastAPI(
     lifespan=lifespan,
     docs_url="/docs" if _is_dev else None,
     redoc_url="/redoc" if _is_dev else None,
+    openapi_url="/openapi.json" if _is_dev else None,
 )
 
 _allowed_origins = [
@@ -457,12 +736,92 @@ if _is_dev:
         "http://127.0.0.1:1420",
     ])
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_allowed_origins,
-    allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "X-API-Key"],
-)
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error(request: Request, exc: RequestValidationError):
+    """Return a readable string ``detail`` (the frontend displays it as is)."""
+    errors = exc.errors()
+    if errors:
+        first = errors[0]
+        where = ".".join(str(p) for p in first.get("loc", ()) if p not in ("body", "query", "form"))
+        message = first.get("msg", "Invalid request")
+        detail = f"{where}: {message}" if where else message
+    else:
+        detail = "Invalid request"
+    return JSONResponse(status_code=422, content={"detail": detail})
+
+
+class BodySizeLimitMiddleware:
+    """Refuse oversized request bodies with 413 while they stream in.
+
+    Checks Content-Length up front, and counts bytes for chunked bodies, so a
+    huge upload is never buffered or parsed in full.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("method") in ("GET", "HEAD", "OPTIONS"):
+            await self.app(scope, receive, send)
+            return
+        limit = _UPLOAD_BODY_LIMITS.get(scope.get("path", ""), _DEFAULT_BODY_LIMIT)
+        for key, value in scope.get("headers", ()):
+            if key == b"content-length":
+                try:
+                    declared = int(value)
+                except ValueError:
+                    declared = -1
+                if declared > limit:
+                    await self._reject(send, limit)
+                    return
+                break
+
+        received = 0
+        response_started = False
+        rejected = False
+
+        async def limited_receive():
+            # FastAPI turns exceptions raised while reading the body into a
+            # 400, so answer 413 here and tell the app the client went away.
+            nonlocal received, rejected
+            if rejected:
+                return {"type": "http.disconnect"}
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    rejected = True
+                    if not response_started:
+                        await self._reject(send, limit)
+                    return {"type": "http.disconnect"}
+            return message
+
+        async def tracking_send(message):
+            nonlocal response_started
+            if rejected:
+                return  # the 413 has been sent; drop the app's own response
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        await self.app(scope, limited_receive, tracking_send)
+
+    @staticmethod
+    async def _reject(send, limit: int) -> None:
+        body = (
+            b'{"detail":"Request is too large. The limit is '
+            + str(limit // (1024 * 1024)).encode()
+            + b' MB."}'
+        )
+        await send({
+            "type": "http.response.start",
+            "status": 413,
+            "headers": [(b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode())],
+        })
+        await send({"type": "http.response.body", "body": body})
+
 
 @app.middleware("http")
 async def validate_api_key(request: Request, call_next):
@@ -475,11 +834,28 @@ async def validate_api_key(request: Request, call_next):
     if request.method == "OPTIONS":
         return await call_next(request)
 
-    provided = request.headers.get("X-API-Key", "")
-    if not provided or not hmac.compare_digest(provided, _access_token):
+    # Compare raw bytes: a non-ASCII header used to make compare_digest raise
+    # TypeError (an unauthenticated 500 instead of 401).
+    provided = b""
+    for key, value in request.scope.get("headers", ()):
+        if key == b"x-api-key":
+            provided = value
+            break
+    if not provided or not hmac.compare_digest(provided, _access_token_bytes):
         return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
 
     return await call_next(request)
+
+
+# Outermost first: the size limit runs before auth parses anything, and CORS
+# wraps everything so even 401/413 responses carry CORS headers.
+app.add_middleware(BodySizeLimitMiddleware)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_allowed_origins,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-API-Key", "X-Generation-Id"],
+)
 
 
 # ============================================================================
@@ -515,6 +891,8 @@ async def download_progress():
         bytes_total=progress.bytes_total,
         speed_mbps=progress.speed_mbps,
         eta=progress.eta,
+        downloaded_bytes=max(0, int(progress.bytes_downloaded or 0)),
+        total_bytes=max(0, int(progress.bytes_total or 0)),
     )
 
 
@@ -572,7 +950,11 @@ async def system_info():
 
 @app.get("/logs", response_model=List[LogEntryResponse])
 async def get_logs(count: int = 100, level: Optional[str] = None):
-    """Get recent log entries."""
+    """Get recent log entries.
+
+    The server never logs user text, voice descriptions, transcripts,
+    translations or output file names: only lengths, ids and settings.
+    """
     buffer = get_log_buffer()
     entries = buffer.get_recent(count=count, level_filter=level)
     return [
@@ -630,8 +1012,10 @@ async def memory_check(model_id: str):
 async def load_model(request: LoadModelRequest):
     """Load or switch the TTS model.
 
-    Runs model download + loading in a background thread so the event loop
-    remains free to serve /download-progress polling requests.
+    Download, verification and loading run in a worker thread so the event
+    loop keeps serving /download-progress polling. A second request for the
+    model that is already loading waits for that load instead of failing; any
+    other overlap gets 409.
     """
     if request.model_id not in MODEL_IDS:
         raise HTTPException(
@@ -644,14 +1028,43 @@ async def load_model(request: LoadModelRequest):
     state = get_startup_state()
 
     try:
-        state.set_phase("downloading-model", f"Downloading {request.model_id} model...", 40)
-        await asyncio.to_thread(model.load, request.model_id)
+        op = _gate.acquire("load", f"loading {request.model_id}", target=f"tts:{request.model_id}")
+    except OperationBusy as busy:
+        current = busy.current
+        if current.kind == "load" and current.target == f"tts:{request.model_id}":
+            # Coalesce a duplicate load of the same model (two auto-load paths).
+            try:
+                await asyncio.wrap_future(current.result)
+            except Exception as exc:
+                raise _map_error(exc, "Model load") from None
+            return {"status": "loaded", "model_id": request.model_id}
+        raise _busy(busy) from None
+
+    if model.is_loaded and model.model_id == request.model_id:
+        _gate.release(op)
+        op.result.set_result(None)
         state.set_phase("ready", "Model loaded and ready", 100)
         return {"status": "loaded", "model_id": request.model_id}
-    except Exception:
-        state.set_phase("error", "Model load failed", 0)
-        logger.exception("Failed to load model")
-        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_DETAIL)
+
+    def on_download_start() -> None:
+        state.set_phase("downloading-model", f"Downloading {request.model_id} model...", 40)
+
+    def work(_op: Operation) -> None:
+        model.load(request.model_id, on_download_start=on_download_start)
+
+    try:
+        state.set_phase("downloading-model", f"Loading {request.model_id} model...", 40)
+        await _gate.run(op, work)
+        state.set_phase("ready", "Model loaded and ready", 100)
+        return {"status": "loaded", "model_id": request.model_id}
+    except Exception as exc:
+        error = _map_error(exc, "Model load")
+        if model.is_loaded:
+            # The old model was kept (resolve fails before unloading).
+            state.set_phase("ready", "Model load failed; previous model still loaded", 100)
+        else:
+            state.set_phase("error", "Model load failed", 0)
+        raise error from None
 
 
 @app.post("/unload-model")
@@ -660,7 +1073,10 @@ async def unload_model():
     model = get_model()
     state = get_startup_state()
 
-    model.unload()
+    try:
+        await _gate.run_exclusive("unload", "unloading the model", lambda _op: model.unload())
+    except OperationBusy as busy:
+        raise _busy(busy) from None
     state.set_phase("checking-models", "Model unloaded, ready to load", 20)
     return {"status": "unloaded"}
 
@@ -669,28 +1085,57 @@ async def unload_model():
 # Generation Endpoints
 # ============================================================================
 
-@app.post("/generate/custom-voice")
-async def generate_custom_voice(request: CustomVoiceRequest):
-    """Generate speech using a preset speaker voice."""
+def _generation_id(request: Request) -> Optional[str]:
+    value = (request.headers.get("X-Generation-Id") or "").strip()
+    return value[:128] or None
+
+
+async def _run_generation(
+    http_request: Request,
+    description: str,
+    work: Callable[[Operation], Any],
+    what: str,
+):
+    """Run one generation under the gate; map cancel, busy and errors."""
     model = get_model()
 
-    if not model.is_loaded:
-        raise HTTPException(status_code=400, detail="Model not loaded")
-
-    if not request.text or not request.text.strip():
-        raise HTTPException(status_code=400, detail="Text cannot be empty")
-
-    if len(request.text) > MAX_TEXT_LENGTH:
-        raise HTTPException(status_code=400, detail=f"Text exceeds maximum length of {MAX_TEXT_LENGTH} characters")
-
-    fmt = request.format if request.format in SUPPORTED_FORMATS else "wav"
-    bitrate = request.mp3_bitrate if request.mp3_bitrate in SUPPORTED_MP3_BITRATES else 192
-    validate_audio_format_options(request.sample_rate, request.bit_depth)
+    def guarded(op: Operation):
+        try:
+            return work(op)
+        finally:
+            reclaim_device_memory(model)
 
     try:
-        clear_cancel()
-        logger.info(f"Generating custom voice: speaker={request.speaker}, lang={request.language}, fmt={fmt}, text={request.text[:50]}...")
-        audio_bytes, media_type = model.generate_custom_voice(
+        audio_bytes, media_type = await _gate.run_exclusive(
+            "generation", description, guarded, op_id=_generation_id(http_request)
+        )
+    except OperationBusy as busy:
+        raise _busy(busy) from None
+    except OperationCancelled:
+        logger.info("%s cancelled", what)
+        return _cancelled_response()
+    except Exception as exc:
+        raise _map_error(exc, what) from None
+    return Response(content=audio_bytes, media_type=media_type)
+
+
+@app.post("/generate/custom-voice")
+async def generate_custom_voice(request: CustomVoiceRequest, http_request: Request):
+    """Generate speech using a preset speaker voice."""
+    model = get_model()
+    _require_loaded_for(model, "custom-voice")
+    _check_text(request.text)
+    _check_optional_text(request.instruction, label="Instruction", limit=MAX_INSTRUCTION_LENGTH)
+    fmt, bitrate = _normalize_output(request.format, request.mp3_bitrate)
+    validate_audio_format_options(request.sample_rate, request.bit_depth)
+
+
+    def work(op: Operation):
+        logger.info(
+            "Generating custom voice: speaker=%s, lang=%s, fmt=%s, chars=%d, instruction_chars=%d",
+            request.speaker, request.language, fmt, len(request.text), len(request.instruction or ""),
+        )
+        return model.generate_custom_voice(
             text=request.text,
             speaker=request.speaker,
             instruction=request.instruction,
@@ -701,19 +1146,15 @@ async def generate_custom_voice(request: CustomVoiceRequest):
             seed=request.seed,
             sample_rate=request.sample_rate if fmt == "wav" else None,
             bit_depth=request.bit_depth,
+            cancel_event=op.cancel_event,
         )
-        if is_cancelled():
-            return Response(status_code=499)
-        return Response(content=audio_bytes, media_type=media_type)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception:
-        logger.exception("Generation failed")
-        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_DETAIL)
+
+    return await _run_generation(http_request, "generating speech", work, "Custom voice generation")
 
 
 @app.post("/generate/voice-clone")
 async def generate_voice_clone(
+    http_request: Request,
     text: str = Form(...),
     reference_text: str = Form(""),
     reference_audio: UploadFile = File(...),
@@ -727,81 +1168,59 @@ async def generate_voice_clone(
 ):
     """Generate speech by cloning a reference voice."""
     model = get_model()
-
-    if not model.is_loaded:
-        raise HTTPException(status_code=400, detail="Model not loaded")
-
-    if not text or not text.strip():
-        raise HTTPException(status_code=400, detail="Text cannot be empty")
-
-    if len(text) > MAX_TEXT_LENGTH:
-        raise HTTPException(status_code=400, detail=f"Text exceeds maximum length of {MAX_TEXT_LENGTH} characters")
-
-    fmt = format if format in SUPPORTED_FORMATS else "wav"
-    bitrate = mp3_bitrate if mp3_bitrate in SUPPORTED_MP3_BITRATES else 192
+    _require_loaded_for(model, "voice-clone")
+    _check_text(text)
+    _check_optional_text(reference_text, label="Reference text", limit=MAX_REFERENCE_TEXT_LENGTH)
+    fmt, bitrate = _normalize_output(format, mp3_bitrate)
     validate_audio_format_options(sample_rate, bit_depth)
+    if not x_vector_only_mode and not reference_text.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Reference text is required unless low-quality mode is enabled.",
+        )
 
-    try:
-        clear_cancel()
-        logger.info(f"Generating voice clone: lang={language}, fmt={fmt}, text={text[:50]}...")
-        audio_data = await reference_audio.read()
-        if len(audio_data) > MAX_AUDIO_SIZE:
-            raise HTTPException(status_code=400, detail=f"Reference audio exceeds maximum size of {MAX_AUDIO_SIZE // (1024*1024)} MB")
-        if not x_vector_only_mode and not reference_text:
-            raise HTTPException(status_code=400, detail="Reference text is required unless low-quality mode is enabled.")
+    audio_data = await read_upload_limited(reference_audio, "Reference audio")
 
-        # Run inference in a thread so the event loop stays free for /logs polling
-        audio_bytes, media_type = await asyncio.to_thread(
-            model.generate_voice_clone,
+
+    def work(op: Operation):
+        logger.info(
+            "Generating voice clone: lang=%s, fmt=%s, chars=%d, reference_bytes=%d, x_vector_only=%s",
+            language, fmt, len(text), len(audio_data), bool(x_vector_only_mode),
+        )
+        return model.generate_voice_clone(
             text=text,
             reference_audio=audio_data,
             reference_text=reference_text,
             language=language,
-            x_vector_only_mode=x_vector_only_mode,
+            x_vector_only_mode=bool(x_vector_only_mode),
             output_format=fmt,
             mp3_bitrate=bitrate,
             seed=seed,
             sample_rate=sample_rate if fmt == "wav" else None,
             bit_depth=bit_depth,
+            cancel_event=op.cancel_event,
         )
-        if is_cancelled():
-            return Response(status_code=499)
-        return Response(content=audio_bytes, media_type=media_type)
-    except HTTPException:
-        raise
-    except RuntimeError as e:
-        error_msg = str(e)
-        logger.exception("Voice clone runtime error")
-        if "model" in error_msg.lower() or "compatibility" in error_msg.lower():
-            raise HTTPException(status_code=400, detail="Voice Clone requires a Base model (0.6B-base or 1.7B-base)")
-        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_DETAIL)
-    except Exception:
-        logger.exception("Voice clone failed")
-        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_DETAIL)
+
+    return await _run_generation(http_request, "generating speech", work, "Voice clone generation")
 
 
 @app.post("/generate/voice-design")
-async def generate_voice_design(request: VoiceDesignRequest):
+async def generate_voice_design(request: VoiceDesignRequest, http_request: Request):
     """Generate speech with a novel voice from description."""
     model = get_model()
-
-    if not model.is_loaded:
-        raise HTTPException(status_code=400, detail="Model not loaded")
-
-    if not request.text or not request.text.strip():
-        raise HTTPException(status_code=400, detail="Text cannot be empty")
-
-    if len(request.text) > MAX_TEXT_LENGTH:
-        raise HTTPException(status_code=400, detail=f"Text exceeds maximum length of {MAX_TEXT_LENGTH} characters")
-
-    fmt = request.format if request.format in SUPPORTED_FORMATS else "wav"
-    bitrate = request.mp3_bitrate if request.mp3_bitrate in SUPPORTED_MP3_BITRATES else 192
+    _require_loaded_for(model, "voice-design")
+    _check_text(request.text)
+    _check_text(request.voice_description, label="Voice description", limit=MAX_VOICE_DESCRIPTION_LENGTH)
+    fmt, bitrate = _normalize_output(request.format, request.mp3_bitrate)
     validate_audio_format_options(request.sample_rate, request.bit_depth)
 
-    try:
-        clear_cancel()
-        logger.info(f"Generating voice design: lang={request.language}, fmt={fmt}, desc={request.voice_description[:50]}...")
-        audio_bytes, media_type = model.generate_voice_design(
+
+    def work(op: Operation):
+        logger.info(
+            "Generating voice design: lang=%s, fmt=%s, chars=%d, description_chars=%d",
+            request.language, fmt, len(request.text), len(request.voice_description),
+        )
+        return model.generate_voice_design(
             text=request.text,
             voice_description=request.voice_description,
             language=request.language,
@@ -811,20 +1230,41 @@ async def generate_voice_design(request: VoiceDesignRequest):
             seed=request.seed,
             sample_rate=request.sample_rate if fmt == "wav" else None,
             bit_depth=request.bit_depth,
+            cancel_event=op.cancel_event,
         )
-        if is_cancelled():
-            return Response(status_code=499)
-        return Response(content=audio_bytes, media_type=media_type)
-    except RuntimeError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception:
-        logger.exception("Voice design failed")
-        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_DETAIL)
+
+    return await _run_generation(http_request, "generating speech", work, "Voice design generation")
+
+
+class _BatchItemFailed(Exception):
+    def __init__(self, index: int, total: int, name: str, cause: BaseException):
+        super().__init__(f"item {index} of {total}")
+        self.index = index
+        self.total = total
+        self.name = name  # returned to the user, never logged
+        self.cause = cause
+
+
+def _iter_file(handle, chunk_size: int = 1024 * 1024) -> Iterator[bytes]:
+    try:
+        handle.seek(0)
+        while True:
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                break
+            yield chunk
+    finally:
+        handle.close()
 
 
 @app.post("/generate/batch")
-async def generate_batch(request: BatchRequest):
-    """Generate a batch of outputs with shared voice configuration."""
+async def generate_batch(request: BatchRequest, http_request: Request):
+    """Generate a batch of outputs with shared voice configuration.
+
+    The batch holds the model gate from its first item to its last, so loads,
+    unloads and other generations get 409 meanwhile. Cancel stops the current
+    item at its next generation step; nothing is returned for a cancelled batch.
+    """
     model = get_model()
 
     if not model.is_loaded:
@@ -841,10 +1281,36 @@ async def generate_batch(request: BatchRequest):
 
     if not request.items:
         raise HTTPException(status_code=400, detail="Batch items cannot be empty")
+    if len(request.items) > MAX_BATCH_ITEMS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"A batch can have at most {MAX_BATCH_ITEMS} items; this one has {len(request.items)}.",
+        )
 
-    fmt = request.format if request.format in SUPPORTED_FORMATS else "wav"
-    bitrate = request.mp3_bitrate if request.mp3_bitrate in SUPPORTED_MP3_BITRATES else 192
+    fmt, bitrate = _normalize_output(request.format, request.mp3_bitrate)
     validate_audio_format_options(request.sample_rate, request.bit_depth)
+
+    total_chars = 0
+    for index, item in enumerate(request.items, start=1):
+        if not item.text or not item.text.strip():
+            raise HTTPException(status_code=400, detail=f"Batch item {index} has empty text")
+        if len(item.text) > MAX_TEXT_LENGTH:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Batch item {index} exceeds maximum length of {MAX_TEXT_LENGTH} characters",
+            )
+        total_chars += len(item.text)
+    if total_chars > MAX_BATCH_TOTAL_CHARS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"The batch has {total_chars} characters in total; the limit is {MAX_BATCH_TOTAL_CHARS}.",
+        )
+
+    _check_optional_text(request.instruction, label="Instruction", limit=MAX_INSTRUCTION_LENGTH)
+    _check_optional_text(request.voice_description, label="Voice description", limit=MAX_VOICE_DESCRIPTION_LENGTH)
+    _check_optional_text(request.reference_text, label="Reference text", limit=MAX_REFERENCE_TEXT_LENGTH)
+    if mode == "voice-design" and not request.voice_description.strip():
+        raise HTTPException(status_code=400, detail="voice_description is required for voice-design mode")
 
     reference_audio_data: Optional[bytes] = None
     if mode == "voice-clone":
@@ -855,128 +1321,120 @@ async def generate_batch(request: BatchRequest):
                 detail="reference_text is required unless x_vector_only_mode is enabled",
             )
 
-    for index, item in enumerate(request.items, start=1):
-        if not item.text or not item.text.strip():
-            raise HTTPException(status_code=400, detail=f"Batch item {index} has empty text")
-        if len(item.text) > MAX_TEXT_LENGTH:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Batch item {index} exceeds maximum length of {MAX_TEXT_LENGTH} characters",
-            )
+    output_names = build_output_names(request.items, fmt)
+    total = len(request.items)
 
-    if mode == "voice-design" and not request.voice_description.strip():
-        raise HTTPException(status_code=400, detail="voice_description is required for voice-design mode")
-
-    clear_cancel()
-    _batch_progress.start(len(request.items))
-    logger.info(
-        "Starting batch generation: mode=%s, items=%d, fmt=%s",
-        mode,
-        len(request.items),
-        fmt,
-    )
-
-    zip_buffer = io.BytesIO()
-    # Tracked so a failure can say which item died and how far the run got.
-    current_index = 0
-    current_name = ""
     try:
-        with zipfile.ZipFile(zip_buffer, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
-            for index, item in enumerate(request.items, start=1):
-                if is_cancelled():
-                    _batch_progress.set_status("cancelled")
-                    logger.info("Batch generation cancelled before item %d", index)
-                    return Response(status_code=499)
+        op = _gate.acquire("batch", f"a batch of {total} items", op_id=_generation_id(http_request))
+    except OperationBusy as busy:
+        raise _busy(busy) from None
 
-                raw_name = sanitize_output_filename(item.output_filename, f"item_{index}")
-                output_filename = ensure_extension(raw_name, fmt)
-                current_index = index
-                current_name = output_filename
-                _batch_progress.set_current_item(output_filename)
+    _batch_progress.start(total)
+    logger.info("Starting batch generation: mode=%s, items=%d, fmt=%s, chars=%d",
+                mode, total, fmt, total_chars)
 
-                if mode == "custom-voice":
-                    audio_bytes, _ = await asyncio.to_thread(
-                        model.generate_custom_voice,
-                        text=item.text,
-                        speaker=request.speaker,
-                        instruction=request.instruction,
-                        language=request.language,
-                        output_format=fmt,
-                        mp3_bitrate=bitrate,
-                        stable_lead_in=request.stable_lead_in,
-                        seed=request.seed,
-                        sample_rate=request.sample_rate if fmt == "wav" else None,
-                        bit_depth=request.bit_depth,
-                    )
-                elif mode == "voice-design":
-                    audio_bytes, _ = await asyncio.to_thread(
-                        model.generate_voice_design,
-                        text=item.text,
-                        voice_description=request.voice_description,
-                        language=request.language,
-                        output_format=fmt,
-                        mp3_bitrate=bitrate,
-                        stable_lead_in=request.stable_lead_in,
-                        seed=request.seed,
-                        sample_rate=request.sample_rate if fmt == "wav" else None,
-                        bit_depth=request.bit_depth,
-                    )
-                else:
-                    audio_bytes, _ = await asyncio.to_thread(
-                        model.generate_voice_clone,
-                        text=item.text,
-                        reference_audio=reference_audio_data,
-                        reference_text=request.reference_text,
-                        language=request.language,
-                        x_vector_only_mode=request.x_vector_only_mode,
-                        output_format=fmt,
-                        mp3_bitrate=bitrate,
-                        seed=request.seed,
-                        sample_rate=request.sample_rate if fmt == "wav" else None,
-                        bit_depth=request.bit_depth,
-                    )
+    def run_batch(op: Operation):
+        # Spills to an anonymous temp file (unlinked at creation) above 64 MB.
+        spool = tempfile.SpooledTemporaryFile(max_size=64 * 1024 * 1024)
+        try:
+            with zipfile.ZipFile(spool, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
+                for index, (item, output_filename) in enumerate(zip(request.items, output_names), start=1):
+                    op.check_cancelled()
+                    _batch_progress.set_current_item(output_filename)
+                    try:
+                        if mode == "custom-voice":
+                            audio_bytes, _ = model.generate_custom_voice(
+                                text=item.text,
+                                speaker=request.speaker,
+                                instruction=request.instruction,
+                                language=request.language,
+                                output_format=fmt,
+                                mp3_bitrate=bitrate,
+                                stable_lead_in=request.stable_lead_in,
+                                seed=request.seed,
+                                sample_rate=request.sample_rate if fmt == "wav" else None,
+                                bit_depth=request.bit_depth,
+                                cancel_event=op.cancel_event,
+                            )
+                        elif mode == "voice-design":
+                            audio_bytes, _ = model.generate_voice_design(
+                                text=item.text,
+                                voice_description=request.voice_description,
+                                language=request.language,
+                                output_format=fmt,
+                                mp3_bitrate=bitrate,
+                                stable_lead_in=request.stable_lead_in,
+                                seed=request.seed,
+                                sample_rate=request.sample_rate if fmt == "wav" else None,
+                                bit_depth=request.bit_depth,
+                                cancel_event=op.cancel_event,
+                            )
+                        else:
+                            audio_bytes, _ = model.generate_voice_clone(
+                                text=item.text,
+                                reference_audio=reference_audio_data,
+                                reference_text=request.reference_text,
+                                language=request.language,
+                                x_vector_only_mode=request.x_vector_only_mode,
+                                output_format=fmt,
+                                mp3_bitrate=bitrate,
+                                seed=request.seed,
+                                sample_rate=request.sample_rate if fmt == "wav" else None,
+                                bit_depth=request.bit_depth,
+                                cancel_event=op.cancel_event,
+                            )
+                    except OperationCancelled:
+                        raise
+                    except Exception as exc:
+                        raise _BatchItemFailed(index, total, output_filename, exc) from exc
+                    finally:
+                        reclaim_device_memory(model)
 
-                if is_cancelled():
-                    _batch_progress.set_status("cancelled")
-                    logger.info("Batch generation cancelled at item %d", index)
-                    return Response(status_code=499)
+                    op.check_cancelled()
+                    archive.writestr(output_filename, audio_bytes)
+                    _batch_progress.increment_completed()
+        except BaseException:
+            spool.close()
+            raise
+        return spool
 
-                archive.writestr(output_filename, audio_bytes)
-                _batch_progress.increment_completed()
-                await asyncio.to_thread(reclaim_device_memory, model)
-
-        _batch_progress.set_current_item("")
-        _batch_progress.set_status("completed")
-        logger.info("Batch generation complete: %d item(s)", len(request.items))
-        zip_buffer.seek(0)
-        return Response(
-            content=zip_buffer.read(),
-            media_type="application/zip",
-            headers={"Content-Disposition": 'attachment; filename="batch_results.zip"'},
-        )
-    except HTTPException:
+    try:
+        spool = await _gate.run(op, run_batch)
+    except OperationCancelled:
+        _batch_progress.set_status("cancelled")
+        logger.info("Batch generation cancelled after %d of %d item(s)",
+                    _batch_progress.snapshot().completed, total)
+        return _cancelled_response()
+    except _BatchItemFailed as failure:
         _batch_progress.set_status("error")
-        raise
-    except Exception:
+        mapped = _map_error(failure.cause, f"Batch item {failure.index} of {failure.total}")
+        if mapped.status_code >= 500 and mapped.detail == INTERNAL_ERROR_DETAIL:
+            detail = (
+                f"Batch failed while generating item {failure.index} of {failure.total} "
+                f"({failure.name}). "
+                "No files were produced — a batch is only downloadable once every item "
+                "finishes. See the Debug console for details."
+            )
+        else:
+            detail = (f"Batch failed on item {failure.index} of {failure.total} "
+                      f"({failure.name}): {mapped.detail}")
+        raise HTTPException(status_code=mapped.status_code, detail=detail) from None
+    except Exception as exc:
         _batch_progress.set_status("error")
-        # Log the traceback for the Debug console, but return only what is safe
-        # and useful: which item died and how far the run got. Issue #13's
-        # reporter had no way to tell either from a bare "Internal server error".
-        logger.exception(
-            "Batch generation failed on item %d of %d (%s)",
-            current_index,
-            len(request.items),
-            current_name,
-        )
-        raise HTTPException(
-            status_code=500,
-            detail=(
-                f"Batch failed while generating item {current_index} of "
-                f"{len(request.items)} ({current_name}). No files were produced — "
-                f"a batch is only downloadable once every item finishes. "
-                f"See the Debug console for details."
-            ),
-        )
+        raise _map_error(exc, "Batch generation") from None
+
+    _batch_progress.set_current_item("")
+    _batch_progress.set_status("completed")
+    logger.info("Batch generation complete: %d item(s)", total)
+    size = spool.tell()
+    return StreamingResponse(
+        _iter_file(spool),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": 'attachment; filename="batch_results.zip"',
+            "Content-Length": str(size),
+        },
+    )
 
 
 @app.get("/batch-progress", response_model=BatchProgressResponse)
@@ -990,19 +1448,38 @@ async def batch_progress():
 # ============================================================================
 
 @app.post("/cancel-generation")
-async def cancel_generation():
-    """Cancel the current generation request.
+async def cancel_generation(request: Request):
+    """Cancel the running generation or batch.
 
-    Sets a cancellation flag that generation checks between steps.
-    The actual cancellation depends on model cooperation — the flag is
-    checked before/after generation and the result is discarded if set.
+    Optional JSON body ``{"generation_id": "..."}`` (the X-Generation-Id the
+    client sent with its generate request) cancels only that request; a
+    cancel for an id that has not started yet is remembered for a minute.
+    Without an id, whatever generation or batch is running is cancelled.
+
+    The take stops at its next talker step (well under a second); the
+    cancelled request answers 499 {"detail": "cancelled"}. Cancel never
+    affects a later request.
     """
-    request_cancel()
-    snapshot = _batch_progress.snapshot()
-    if snapshot.status == "running":
+    generation_id: Optional[str] = None
+    try:
+        raw = await request.body()
+        if raw:
+            generation_id = CancelRequest.model_validate_json(raw).generation_id
+    except Exception:
+        generation_id = None
+    generation_id = (generation_id or "").strip()[:128] or None
+    if generation_id is None:
+        generation_id = _generation_id(request)
+
+    op = _gate.cancel(generation_id)
+    if op is not None and op.kind == "batch":
         _batch_progress.set_status("cancelling")
-    logger.info("Generation cancellation requested")
-    return {"status": "cancelled"}
+    logger.info("Generation cancellation requested (%s)", "matched" if op else "nothing running")
+    return {
+        "status": "cancelled",
+        "cancelled_running": op is not None,
+        "generation_id": op.id if op is not None else generation_id,
+    }
 
 
 # ============================================================================
@@ -1035,11 +1512,7 @@ async def whisper_models():
 
 @app.post("/load-whisper")
 async def load_whisper(request: LoadWhisperRequest):
-    """Load a Whisper model for transcription.
-
-    Runs download + loading in a background thread so the event loop
-    remains free to serve /download-progress polling requests.
-    """
+    """Load a Whisper model for transcription (in a worker thread)."""
     if request.model_size not in WHISPER_MODEL_REPOS:
         raise HTTPException(
             status_code=400,
@@ -1048,21 +1521,31 @@ async def load_whisper(request: LoadWhisperRequest):
         )
 
     whisper = get_whisper_model()
+    if whisper.is_loaded and whisper.model_size == request.model_size:
+        return {"status": "loaded", "model_size": request.model_size}
 
     try:
-        logger.info(f"Loading Whisper model: {request.model_size}")
-        await asyncio.to_thread(whisper.load, request.model_size)
+        logger.info("Loading Whisper model: %s", request.model_size)
+        await _gate.run_exclusive(
+            "load", f"loading Whisper {request.model_size}",
+            lambda _op: whisper.load(request.model_size),
+            target=f"whisper:{request.model_size}",
+        )
         return {"status": "loaded", "model_size": request.model_size}
-    except Exception:
-        logger.exception("Failed to load Whisper model")
-        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_DETAIL)
+    except OperationBusy as busy:
+        raise _busy(busy) from None
+    except Exception as exc:
+        raise _map_error(exc, "Whisper model load") from None
 
 
 @app.post("/unload-whisper")
 async def unload_whisper():
     """Unload the Whisper model to free memory."""
     whisper = get_whisper_model()
-    whisper.unload()
+    try:
+        await _gate.run_exclusive("unload", "unloading Whisper", lambda _op: whisper.unload())
+    except OperationBusy as busy:
+        raise _busy(busy) from None
     return {"status": "unloaded"}
 
 
@@ -1087,36 +1570,31 @@ async def transcribe(
             ),
         )
 
-    audio_data = await audio.read()
-    if len(audio_data) > MAX_AUDIO_SIZE:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Audio file exceeds maximum size of {MAX_AUDIO_SIZE // (1024*1024)} MB",
-        )
+    audio_data = await read_upload_limited(audio, "Audio file")
+    logger.info("%s audio: %d bytes",
+                "Translating" if normalized_task == "translate" else "Transcribing", len(audio_data))
 
     try:
-        if normalized_task == "translate":
-            logger.info("Translating audio with Whisper...")
-        else:
-            logger.info("Transcribing audio...")
-
-        result = await asyncio.to_thread(whisper.transcribe, audio_data, normalized_task)
-
-        operation = "Translation" if normalized_task == "translate" else "Transcription"
-        logger.info(
-            f"{operation} complete: lang={result.language}, "
-            f"duration={result.duration_seconds}s, "
-            f"text={result.text[:80]}..."
+        result = await _gate.run_exclusive(
+            "transcription", "transcribing audio",
+            lambda _op: whisper.transcribe(audio_data, normalized_task),
         )
-        return TranscriptionResponse(
-            text=result.text,
-            language=result.language,
-            confidence=result.language_probability,
-            duration_seconds=result.duration_seconds,
-        )
-    except Exception:
-        logger.exception("Transcription failed")
-        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_DETAIL)
+    except OperationBusy as busy:
+        raise _busy(busy) from None
+    except Exception as exc:
+        raise _map_error(exc, "Transcription") from None
+
+    operation = "Translation" if normalized_task == "translate" else "Transcription"
+    logger.info(
+        "%s complete: lang=%s, duration=%ss, chars=%d",
+        operation, result.language, result.duration_seconds, len(result.text),
+    )
+    return TranscriptionResponse(
+        text=result.text,
+        language=result.language,
+        confidence=result.language_probability,
+        duration_seconds=result.duration_seconds,
+    )
 
 
 @app.get("/translation-status", response_model=TranslationStatusResponse)
@@ -1162,62 +1640,63 @@ async def load_translation(request: LoadTranslationRequest):
 
     try:
         logger.info("Loading translation model: %s", request.model_key)
-        await asyncio.to_thread(translator.load, request.model_key)
+        await _gate.run_exclusive(
+            "load", f"loading translation model {request.model_key}",
+            lambda _op: translator.load(request.model_key),
+            target=f"translation:{request.model_key}",
+        )
         return {"status": "loaded", "model_key": translator.model_key}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception:
-        logger.exception("Failed to load translation model")
-        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_DETAIL)
+    except OperationBusy as busy:
+        raise _busy(busy) from None
+    except Exception as exc:
+        raise _map_error(exc, "Translation model load") from None
 
 
 @app.post("/unload-translation")
 async def unload_translation():
     """Unload the local translation model to free memory."""
     translator = get_local_translator()
-    translator.unload()
+    try:
+        await _gate.run_exclusive("unload", "unloading the translation model",
+                                  lambda _op: translator.unload())
+    except OperationBusy as busy:
+        raise _busy(busy) from None
     return {"status": "unloaded"}
 
 
 @app.post("/translate-text", response_model=TranslateTextResponse)
 async def translate_text(request: TranslateTextRequest):
-    """Translate input text to a target language locally."""
-    if not request.text or not request.text.strip():
-        raise HTTPException(status_code=400, detail="Text cannot be empty")
+    """Translate input text to a target language locally.
 
-    if len(request.text) > MAX_TEXT_LENGTH:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Text exceeds maximum length of {MAX_TEXT_LENGTH} characters",
-        )
+    Long text is split into sentence-aligned chunks; nothing is truncated.
+    """
+    _check_text(request.text)
 
     translator = get_local_translator()
     if not translator.is_loaded:
         raise HTTPException(status_code=400, detail="Translation model not loaded")
 
     try:
-        result = await asyncio.to_thread(
-            translator.translate_text,
-            request.text,
-            request.target_language,
-            request.source_language,
+        result = await _gate.run_exclusive(
+            "translation", "translating text",
+            lambda _op: translator.translate_text(
+                request.text, request.target_language, request.source_language,
+            ),
         )
-        logger.info(
-            "Text translation complete: %s -> %s, text=%s...",
-            result.source_language,
-            result.target_language,
-            result.text[:80],
-        )
-        return TranslateTextResponse(
-            text=result.text,
-            source_language=result.source_language,
-            target_language=result.target_language,
-        )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception:
-        logger.exception("Text translation failed")
-        raise HTTPException(status_code=500, detail=INTERNAL_ERROR_DETAIL)
+    except OperationBusy as busy:
+        raise _busy(busy) from None
+    except Exception as exc:
+        raise _map_error(exc, "Text translation") from None
+
+    logger.info(
+        "Text translation complete: %s -> %s, chars_in=%d, chars_out=%d",
+        result.source_language, result.target_language, len(request.text), len(result.text),
+    )
+    return TranslateTextResponse(
+        text=result.text,
+        source_language=result.source_language,
+        target_language=result.target_language,
+    )
 
 
 # ============================================================================
@@ -1226,16 +1705,12 @@ async def translate_text(request: TranslateTextRequest):
 
 @app.post("/shutdown")
 async def shutdown():
-    """Graceful shutdown."""
-    model = get_model()
-    if model.is_loaded:
-        model.unload()
-    whisper = get_whisper_model()
-    if whisper.is_loaded:
-        whisper.unload()
-    translator = get_local_translator()
-    if translator.is_loaded:
-        translator.unload()
+    """Graceful shutdown: stop any running work, free models, exit."""
+    _gate.cancel_all()
+    try:
+        _unload_everything()
+    except Exception:  # pragma: no cover - exiting anyway
+        logger.warning("Model cleanup during shutdown failed")
 
     logger.info("Shutdown requested")
     # Signal the process to exit
@@ -1252,7 +1727,7 @@ def main():
     import uvicorn
 
     port = int(os.environ.get("TTS_SERVER_PORT", "8765"))
-    host = os.environ.get("TTS_SERVER_HOST", "127.0.0.1")
+    host = resolve_bind_host()
 
     # On Windows, when spawned with CREATE_NO_WINDOW and piped streams,
     # logging writes from background threads can fail with OSError.
@@ -1298,8 +1773,10 @@ def main():
             "/startup-status",
             "/model-status",
             "/download-progress",
+            "/batch-progress",
             "/whisper-status",
             "/translation-status",
+            "/logs",
         }
 
         def filter(self, record: logging.LogRecord) -> bool:
