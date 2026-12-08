@@ -312,6 +312,16 @@ class TestResolveWithRealHub:
         assert result["refetched"], "expected a re-download"
         assert all("1" * 40 in path for path in result["refetched"])
         assert any(path.endswith("/model.safetensors") for path in result["refetched"])
+        # The repair is a tracked download session with byte progress over
+        # just the re-fetched file, and the tracker ends in "complete".
+        assert result["download_started_calls"] == 1
+        total = result["repair_total"]
+        assert result["progress_first"] == [0, total]
+        assert result["progress_last"] == [total, total]
+        assert result["progress_intermediate"]
+        assert result["statuses"] == ["downloading"]
+        assert result["tracker_bytes"] == total
+        assert result["tracker_final"] == "complete"
 
     def test_renamed_repo_cache_and_moved_main_do_not_trigger_network(self):
         result = _scenario("scenario_alias_and_pinned_revision")
