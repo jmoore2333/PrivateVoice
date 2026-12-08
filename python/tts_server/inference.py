@@ -16,7 +16,7 @@ import torch
 
 from qwen_tts import Qwen3TTSModel
 
-from .audio_io import decode_reference_audio, resample_audio
+from .audio_io import REFERENCE_XVECTOR_SECONDS, decode_reference_audio, resample_audio
 from .device import DeviceConfig, get_device_config, synchronize_device, clear_cache
 from .model_registry import QWEN_MODEL_SPECS, resolve_model
 from .operations import OperationCancelled
@@ -388,9 +388,17 @@ class TTSModel:
             logger.info("Model unloaded")
 
     @staticmethod
-    def _load_audio_from_bytes(audio_bytes: bytes) -> tuple[np.ndarray, int]:
-        """Decode reference audio in memory (format and duration checked)."""
-        return decode_reference_audio(audio_bytes)
+    def _load_audio_from_bytes(audio_bytes: bytes, x_vector_only_mode: bool = False) -> tuple[np.ndarray, int]:
+        """Decode reference audio in memory (format and duration checked).
+
+        In x-vector-only mode the clip is trimmed to its first
+        REFERENCE_XVECTOR_SECONDS; in ICL mode it is used whole, since the
+        transcript has to match it.
+        """
+        return decode_reference_audio(
+            audio_bytes,
+            trim_seconds=REFERENCE_XVECTOR_SECONDS if x_vector_only_mode else None,
+        )
 
     @staticmethod
     def _set_seed(seed: int) -> None:
@@ -503,7 +511,7 @@ class TTSModel:
             Tuple of (audio bytes, media type)
         """
         with self._generation("voice-clone", cancel_event):
-            ref_audio_np, ref_sr = self._load_audio_from_bytes(reference_audio)
+            ref_audio_np, ref_sr = self._load_audio_from_bytes(reference_audio, bool(x_vector_only_mode))
             logger.info(
                 "Voice clone: reference %.1f s at %d Hz, mode=%s, device=%s",
                 ref_audio_np.shape[0] / ref_sr, ref_sr,

@@ -54,12 +54,20 @@ try:
 except AudioDurationError as e:
     assert not e.too_long
 try:
-    decode_reference_audio(encode(61.0, 8000)); raise SystemExit("long accepted")
+    decode_reference_audio(encode(301.0, 8000)); raise SystemExit("long accepted")
 except AudioDurationError as e:
-    assert e.too_long and "60.0 seconds" in str(e)
+    assert e.too_long and "300.0 seconds" in str(e)
+
+# A 75 s recording (longer than the old 60 s cap) still works: whole in ICL
+# mode, trimmed to the first 60 s in x-vector mode.
+s, r = decode_reference_audio(encode(75.0, 8000))
+assert r == 8000 and s.shape[0] == 75 * 8000, s.shape
+t, r = decode_reference_audio(encode(75.0, 8000), trim_seconds=60.0)
+assert r == 8000 and t.shape[0] == 60 * 8000, t.shape
+assert np.array_equal(t, s[:60 * 8000])
 
 # A WAV header that lies about its length cannot make the read unbounded.
-long_wav = bytearray(encode(70.0, 8000))
+long_wav = bytearray(encode(301.0, 8000))
 long_wav[40:44] = (0xFFFFFFF0).to_bytes(4, "little")  # data chunk size
 try:
     decode_reference_audio(bytes(long_wav)); raise SystemExit("lying header accepted")
@@ -162,6 +170,13 @@ for xvec in (True, False):
     assert kwargs["ref_text"] == (None if xvec else "the transcript")
     ref_audio, ref_rate = kwargs["ref_audio"]
     assert ref_rate == 16000 and ref_audio.dtype == np.float32
+
+    # A 75 s reference (a long recording or saved profile) is accepted: whole
+    # in ICL mode, where the transcript must match, trimmed to 60 s in x-vector.
+    m.generate_voice_clone(text="hello", reference_audio=wav(75.0, 8000),
+                           reference_text="the transcript", x_vector_only_mode=xvec)
+    ref_audio, ref_rate = fake.generate_voice_clone.call_args.kwargs["ref_audio"]
+    assert ref_rate == 8000 and ref_audio.shape[0] == (60 if xvec else 75) * 8000, ref_audio.shape
 
 # Custom voice and voice design kwargs also match the real signatures.
 m = TTSModel()
