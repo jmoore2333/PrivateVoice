@@ -83,6 +83,7 @@ function createDebugStore() {
       } else {
         logs = await ttsClient.getLogs(count);
       }
+      if (!Array.isArray(logs)) logs = [];
       if (logs.length > 0 || state.logs.length === 0) {
         state.logs = logs.map(toDebugEntry).slice(-MAX_LOGS);
       }

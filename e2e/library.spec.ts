@@ -106,9 +106,9 @@ test.describe('Voice Library Drawer', () => {
     await navigateAndWait(page);
     await openLibraryDrawer(page);
 
-    // Click the backdrop overlay
-    const backdrop = page.locator('[aria-label="Close drawer"]').first();
-    await backdrop.click({ force: true });
+    // Click the backdrop above the drawer (its centre is covered by the drawer)
+    const backdrop = page.locator('[aria-label="Close library"]');
+    await backdrop.click({ position: { x: 20, y: 20 } });
 
     await expect(page.getByRole('heading', { name: 'Voice Library' })).not.toBeVisible({ timeout: 5000 });
   });
@@ -289,6 +289,71 @@ test.describe('Voice Library with data', () => {
     await searchInput.clear();
     await expect(page.getByText('Hello World Audio')).toBeVisible();
     await expect(page.getByText('Second Audio Clip')).toBeVisible();
+  });
+
+  test('is a modal dialog that returns focus to the Library button', async ({ page }) => {
+    await navigateAndWait(page);
+    await openLibraryDrawer(page);
+    const dialog = page.getByRole('dialog', { name: 'Voice Library' });
+    await expect(dialog).toHaveAttribute('aria-modal', 'true');
+    // Focus moved into the dialog.
+    await expect.poll(() => dialog.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+
+    await page.keyboard.press('Escape');
+    await expect(dialog).not.toBeVisible();
+    await expect(page.locator('button[title="Voice Library"]')).toBeFocused();
+  });
+
+  test('Export writes the saved audio where the save dialog says', async ({ page }) => {
+    await navigateAndWait(page);
+    await openLibraryDrawer(page);
+    await page.getByRole('button', { name: /Audio \(/ }).click();
+
+    await page.getByRole('button', { name: 'More options for Hello World Audio' }).click();
+    await page.getByRole('button', { name: 'Export' }).click();
+
+    await expect(page.getByText('Exported “Hello World Audio”.')).toBeVisible();
+    expect(await readMockFile(page, '/mock/Exports/export.wav')).not.toBeNull();
+  });
+
+  test('Delete asks first; Keep keeps the item, Delete removes it and its files', async ({ page }) => {
+    await navigateAndWait(page);
+    await openLibraryDrawer(page);
+    await page.getByRole('button', { name: /Audio \(/ }).click();
+
+    await page.getByRole('button', { name: 'More options for Second Audio Clip' }).click();
+    await page.getByRole('button', { name: 'Delete' }).click();
+    const confirm = page.getByRole('group', { name: 'Confirm delete' });
+    await expect(confirm).toBeVisible();
+    await confirm.getByRole('button', { name: 'Keep' }).click();
+    await expect(page.getByText('Second Audio Clip')).toBeVisible();
+    expect(await mockFilePaths(page)).toContain('library/audio-2.wav');
+
+    await page.getByRole('button', { name: 'More options for Second Audio Clip' }).click();
+    await page.getByRole('button', { name: 'Delete' }).click();
+    await page.getByRole('group', { name: 'Confirm delete' }).getByRole('button', { name: 'Delete' }).click();
+    await expect(page.getByText('Second Audio Clip')).not.toBeVisible();
+    expect(await mockFilePaths(page)).not.toContain('library/audio-2.wav');
+    expect(await readMockFile(page, 'library/index.json')).not.toContain('audio-2');
+  });
+
+  test('Escape in the Rename box cancels the rename and leaves the Library open', async ({ page }) => {
+    await navigateAndWait(page);
+    await openLibraryDrawer(page);
+    await page.getByRole('button', { name: /Audio \(/ }).click();
+
+    await page.getByRole('button', { name: 'More options for Hello World Audio' }).click();
+    await page.getByRole('button', { name: 'Edit' }).click();
+    const rename = page.getByRole('dialog', { name: 'Rename' });
+    await expect(rename).toBeVisible();
+    await expect(rename.getByRole('textbox', { name: 'New name' })).toBeFocused();
+    await rename.getByRole('textbox', { name: 'New name' }).fill('Changed my mind');
+
+    await page.keyboard.press('Escape');
+    await expect(rename).not.toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Voice Library' })).toBeVisible();
+    await expect(page.getByText('Hello World Audio')).toBeVisible();
+    expect(await readMockFile(page, 'library/index.json')).not.toContain('Changed my mind');
   });
 });
 

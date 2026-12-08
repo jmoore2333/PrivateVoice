@@ -215,6 +215,12 @@ export async function setupMocks(
         }
         if (cmd === 'plugin:event|unlisten') return;
         if (cmd === 'get_tts_port') return 8765;
+        if (cmd === 'get_sidecar_logs') {
+          return [
+            { level: 'INFO', message: '[10:00:00] INFO - Uvicorn running on http://127.0.0.1:8765', timestamp: '10:00:00' },
+            { level: 'INFO', message: '[10:00:01] INFO - Generating custom voice: lang=english, fmt=wav, text=private words...', timestamp: '10:00:01' },
+          ];
+        }
         // Mock env_manager commands
         if (cmd === 'get_environment_status') {
           return {
@@ -364,7 +370,7 @@ export async function setupMocks(
       return route.fulfill({
         status: 200,
         contentType: 'audio/wav',
-        body: makeWavBytes() as any,
+        body: Buffer.from(makeWavBytes()),
       });
     }
 
@@ -372,7 +378,7 @@ export async function setupMocks(
       return route.fulfill({
         status: 200,
         contentType: 'audio/wav',
-        body: makeWavBytes() as any,
+        body: Buffer.from(makeWavBytes()),
       });
     }
 
@@ -380,7 +386,7 @@ export async function setupMocks(
       return route.fulfill({
         status: 200,
         contentType: 'audio/wav',
-        body: makeWavBytes() as any,
+        body: Buffer.from(makeWavBytes()),
       });
     }
 
