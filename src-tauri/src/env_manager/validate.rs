@@ -126,11 +126,25 @@ pub fn assess_with(
         Ok(m) => m,
         Err(e) => {
             println!("[env_manager::validate] {} — rebuilding the runtime", e);
+            // A requested Full rebuild must still wipe the runtime: without
+            // that, a damaged managed Python or uv cache is reused on every
+            // retry and the marker stays unreadable, so the rebuild never runs.
+            let action = match repair {
+                Some(kind) => Action::Install {
+                    choice: VariantChoice::Detect,
+                    wipe_runtime: kind == RepairKind::Full,
+                    reason: format!(
+                        "unreadable setup marker; repair requested ({})",
+                        kind.as_str()
+                    ),
+                },
+                None => install(VariantChoice::Detect, "unreadable setup marker"),
+            };
             return Assessment {
                 state: SetupState::Corrupted {
                     reason: format!("The setup record is unreadable ({}).", e),
                 },
-                action: install(VariantChoice::Detect, "unreadable setup marker"),
+                action,
                 marker: None,
             };
         }
@@ -452,6 +466,25 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn unreadable_marker_honours_a_requested_full_rebuild() {
+        let wipe = |repair| {
+            let a = run_with(Err("bad".into()), repair, true, true, "lock-1", "src-1");
+            assert!(matches!(a.state, SetupState::Corrupted { .. }));
+            match a.action {
+                Action::Install {
+                    choice: VariantChoice::Detect,
+                    wipe_runtime,
+                    ..
+                } => wipe_runtime,
+                other => panic!("expected an install, got {:?}", other),
+            }
+        };
+        assert!(wipe(Some(RepairKind::Full)));
+        assert!(!wipe(Some(RepairKind::Reinstall)));
+        assert!(!wipe(None));
     }
 
     #[test]
