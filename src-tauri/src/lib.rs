@@ -571,56 +571,13 @@ async fn start_tts_server(
             },
         );
 
-        let setup_state = env_manager::validate::check_environment(&app)?;
-
-        match setup_state {
-            env_manager::SetupState::Ready {
-                gpu_target,
-                gpu_display,
-            } => {
-                println!("Environment ready: {} ({})", gpu_display, gpu_target);
-            }
-            env_manager::SetupState::NeedsSetup => {
-                println!("First-time setup required — running installer...");
-                let gpu = env_manager::gpu::detect_gpu();
-                let _ = app.emit(
-                    "sidecar-startup",
-                    StartupEvent {
-                        phase: "setup-detecting-hardware".to_string(),
-                        message: format!("Detected: {}", gpu.display_name()),
-                        progress: 3,
-                    },
-                );
-                env_manager::run_setup(&app, &gpu)?;
-            }
-            env_manager::SetupState::NeedsUpdate { reason } => {
-                println!("Environment update required: {}", reason);
-                let _ = app.emit(
-                    "sidecar-startup",
-                    StartupEvent {
-                        phase: "setup-detecting-hardware".to_string(),
-                        message: "Updating Python environment...".to_string(),
-                        progress: 2,
-                    },
-                );
-                let gpu = env_manager::gpu::detect_gpu();
-                env_manager::run_setup(&app, &gpu)?;
-            }
-            env_manager::SetupState::Corrupted { reason } => {
-                println!("Environment corrupted: {} — running repair...", reason);
-                let _ = app.emit(
-                    "sidecar-startup",
-                    StartupEvent {
-                        phase: "setup-detecting-hardware".to_string(),
-                        message: "Repairing Python environment...".to_string(),
-                        progress: 2,
-                    },
-                );
-                // Delete marker + venv and re-setup
-                env_manager::validate::repair_environment(&app, true)?;
-                let gpu = env_manager::gpu::detect_gpu();
-                env_manager::run_setup(&app, &gpu)?;
-            }
+        // Install, update or repair the runtime as needed. Only a first
+        // install or an explicit repair re-detects the GPU; an update that
+        // changed only the server source just copies it. Downloaded models
+        // are never deleted here.
+        match env_manager::setup::ensure_environment(&app)? {
+            env_manager::setup::Outcome::AlreadyReady => println!("Environment ready"),
+            outcome => println!("Environment prepared: {:?}", outcome),
         }
 
         // Step 2: Spawn the TTS server from the venv
@@ -729,15 +686,22 @@ fn get_sidecar_logs(
 }
 
 /// Get the current environment status (for frontend settings panel).
+/// Async and on a blocking worker: it walks python_env to size it, which can
+/// take seconds and must not freeze the UI.
 #[tauri::command]
-fn get_environment_status(
+async fn get_environment_status(
     app: tauri::AppHandle,
 ) -> Result<env_manager::validate::EnvironmentStatus, String> {
-    env_manager::validate::get_environment_status(&app)
+    tauri::async_runtime::spawn_blocking(move || {
+        env_manager::validate::get_environment_status(&app)
+    })
+    .await
+    .map_err(|e| format!("Environment status check failed: {}", e))?
 }
 
-/// Repair the environment — deletes marker and optionally the venv.
-/// The next launch will trigger a fresh setup.
+/// Request a repair of the Python runtime. It runs on the next server start
+/// (Retry or relaunch): `delete_venv` = full rebuild (also re-downloads the
+/// managed Python and packages). Downloaded models and the library are kept.
 #[tauri::command]
 async fn repair_environment(
     app: tauri::AppHandle,
