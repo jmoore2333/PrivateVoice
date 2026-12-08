@@ -180,6 +180,7 @@
       <button
         class="w-4 h-4 rounded-full bg-[var(--color-bg-hover)] text-[var(--color-text-muted)] text-xs hover:bg-[var(--color-bg-elevated)]"
         title="Describe how the voice should sound: emotion, pace, emphasis, etc."
+        aria-label="Help: style instruction"
         onclick={() => helpStore.open('custom-voice')}
       >
         ?

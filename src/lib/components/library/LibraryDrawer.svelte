@@ -1,5 +1,8 @@
 <script lang="ts">
-  import { libraryStore } from '$lib/stores/libraryStore.svelte';
+  import { libraryStore, type LibraryItem as LibraryItemType } from '$lib/stores/libraryStore.svelte';
+  import { settingsStore } from '$lib/stores/settingsStore.svelte';
+  import { modalDialog } from '$lib/actions/modalDialog';
+  import { saveBlobAs, audioExtension, audioFilter } from '$lib/utils/exportFile';
   import LibraryItem from './LibraryItem.svelte';
 
   interface Props {
@@ -22,7 +25,49 @@
     libraryStore.saved.filter(item => item.type === 'audio')
   );
 
-  const filteredItems = $derived(() => {
+  /** Result of the last export or delete, shown above the list. */
+  let notice = $state<{ message: string; type: 'success' | 'error' } | null>(null);
+
+  function safeFileName(name: string): string {
+    const cleaned = name
+      .normalize('NFC')
+      .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_')
+      .replace(/^[.\s]+|[.\s]+$/g, '')
+      .slice(0, 80);
+    return cleaned || 'privatevoice';
+  }
+
+  async function exportItem(item: LibraryItemType) {
+    notice = null;
+    try {
+      const blob = await libraryStore.getAudioBlob(item.id);
+      if (!blob) {
+        notice = { message: `The audio for “${item.name}” could not be found.`, type: 'error' };
+        return;
+      }
+      const ext = audioExtension(blob);
+      const outcome = await saveBlobAs(
+        blob,
+        `${safeFileName(item.name)}.${ext}`,
+        audioFilter(ext),
+        settingsStore.state.exportFolder
+      );
+      if (outcome === 'saved') notice = { message: `Exported “${item.name}”.`, type: 'success' };
+    } catch (e) {
+      notice = {
+        message: `Export failed: ${e instanceof Error ? e.message : String(e)}`,
+        type: 'error',
+      };
+    }
+  }
+
+  async function deleteItem(item: LibraryItemType) {
+    notice = null;
+    const result = await libraryStore.removeFromLibrary(item.id);
+    if (!result.ok) notice = { message: `Delete failed: ${result.error}`, type: 'error' };
+  }
+
+  const filteredItems = $derived.by(() => {
     let items = activeTab === 'recent' ? recentItems
       : activeTab === 'voices' ? savedVoices
       : savedAudio;
@@ -42,20 +87,24 @@
 
 {#if isOpen}
   <!-- Backdrop -->
-  <div
+  <button
     class="fixed inset-0 bg-black/50 z-40"
-    role="button"
     tabindex="-1"
-    aria-label="Close drawer"
+    aria-label="Close library"
     onclick={onClose}
-    onkeydown={(e) => e.key === 'Escape' && onClose()}
-  ></div>
+  ></button>
 
   <!-- Drawer -->
-  <div class="fixed inset-x-0 bottom-0 h-[70vh] bg-[var(--color-bg-surface)] border-t border-[var(--color-border-default)] rounded-t-2xl z-50 flex flex-col animate-slideUp">
+  <div
+    class="fixed inset-x-0 bottom-0 h-[70vh] bg-[var(--color-bg-surface)] border-t border-[var(--color-border-default)] rounded-t-2xl z-50 flex flex-col animate-slideUp"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="library-title"
+    use:modalDialog={{ onClose }}
+  >
     <!-- Header -->
     <div class="flex items-center justify-between px-6 py-4 border-b border-[var(--color-border-subtle)]">
-      <h2 class="text-lg font-semibold text-[var(--color-text-primary)]">Voice Library</h2>
+      <h2 id="library-title" class="text-lg font-semibold text-[var(--color-text-primary)]">Voice Library</h2>
       <button
         class="p-2 rounded-lg text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-bg-hover)]"
         onclick={onClose}
@@ -96,6 +145,7 @@
       <div class="relative">
         <input
           type="text"
+          aria-label="Search library"
           bind:value={searchQuery}
           placeholder="Search..."
           class="w-48 pl-9 pr-4 py-2 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-default)] text-sm text-[var(--color-text-primary)] placeholder-[var(--color-text-muted)] focus:outline-none focus:border-[var(--color-accent)]"
@@ -108,14 +158,27 @@
 
     <!-- Content -->
     <div class="flex-1 overflow-y-auto p-6">
-      {#if filteredItems().length > 0}
+      {#if libraryStore.loadError}
+        <p class="mb-3 text-sm text-[var(--color-error)]" role="alert">{libraryStore.loadError}</p>
+      {/if}
+      {#if notice}
+        <p
+          class="mb-3 text-sm {notice.type === 'error' ? 'text-[var(--color-error)]' : 'text-[var(--color-success)]'}"
+          role={notice.type === 'error' ? 'alert' : 'status'}
+        >
+          {notice.message}
+        </p>
+      {/if}
+      {#if filteredItems.length > 0}
         <div class="space-y-2">
-          {#each filteredItems() as item (item.id)}
+          {#each filteredItems as item (item.id)}
             <LibraryItem
               {item}
+              loadAudio={() => libraryStore.ensureAudioUrl(item.id)}
               onUse={() => onUseVoice?.(item.id)}
               onEdit={() => onEditItem?.(item.id)}
-              onDelete={() => { libraryStore.removeFromLibrary(item.id); }}
+              onExport={() => exportItem(item)}
+              onDelete={() => deleteItem(item)}
             />
           {/each}
         </div>

@@ -38,6 +38,7 @@
   import HelpPanel from "$lib/components/help/HelpPanel.svelte";
   import { helpStore } from "$lib/stores/helpStore.svelte";
   import { useKeyboardShortcuts } from "$lib/hooks/useKeyboardShortcuts";
+  import { modalDialog } from "$lib/actions/modalDialog";
 
   // Onboarding
   import Welcome from "$lib/components/onboarding/Welcome.svelte";
@@ -62,6 +63,7 @@
   let isRestartingEngine = $state(false);
   let engineRestartError = $state<string | null>(null);
   let libraryOpen = $state(false);
+  let renameTarget = $state<{ id: string; name: string } | null>(null);
   let generationStartTime = $state<number | null>(null);
   let elapsedTime = $state(0);
   let elapsedInterval: ReturnType<typeof setInterval> | null = null;
@@ -103,6 +105,10 @@
       outputPanelRef?.togglePlay();
     },
     onGenerate: () => {
+      // In batch mode the Generate shortcut would start a single take next to
+      // the batch (with whatever text is left in the editor). Batches start
+      // from their own Start button only.
+      if (inBatchMode || batchState.isProcessing) return;
       if (!ttsState.isGenerating && ttsState.text.trim()) {
         handleGenerate();
       }
@@ -115,9 +121,13 @@
     onSwitchMode: (mode) => {
       handleModeChange(mode);
     },
+    // Typing in a dialog must not act on the page behind it.
+    isBlocked: () => overlayOpen,
     onEscape: () => {
-      // Close any open panels in priority order
-      if (libraryOpen) {
+      // Each dialog closes itself on Escape; this is only a fallback.
+      if (renameTarget) {
+        renameTarget = null;
+      } else if (libraryOpen) {
         libraryOpen = false;
       } else if (settingsStore.isOpen) {
         settingsStore.close();
@@ -132,6 +142,10 @@
   // startup phase string) means a phase the UI does not know cannot stall it.
   const serverUsable = $derived(startupDone && ttsState.serverConnected);
   const showOnboarding = $derived(!settingsStore.state.hasCompletedOnboarding);
+  /** A modal overlay is open: the main layout is made inert and shortcuts pause. */
+  const overlayOpen = $derived(
+    showOnboarding || libraryOpen || !!renameTarget || settingsStore.isOpen || helpStore.isOpen
+  );
 
   /**
    * Why the model cannot be switched now, or null. Loading another model
@@ -239,6 +253,18 @@
     }
   });
 
+  // Settings > Recent Cache Size. Shrinking it revokes the evicted entries' URLs.
+  $effect(() => {
+    libraryStore.setMaxRecent(settingsStore.state.recentCacheSize);
+  });
+
+  let libraryResetError = $state<string | null>(null);
+  async function handleResetDamagedLibrary() {
+    libraryResetError = null;
+    const result = await libraryStore.resetDamagedIndex();
+    if (!result.ok) libraryResetError = result.error;
+  }
+
   // The ONE place that auto-loads a model: once the engine is up and the
   // Welcome dialog is closed. Welcome stores the chosen model as the default,
   // so first launch and later launches take the same path. Before this, the
@@ -284,6 +310,9 @@
   });
 
   onMount(() => {
+    // Settings > Show debug console on startup
+    if (settingsStore.state.showDebugOnStartup) debugStore.show();
+
     listen<{ phase: string; message: string; progress: number }>("sidecar-startup", (event) => {
       // Only the loading screen shows these. After startup the shell keeps
       // emitting phases it guesses from log lines; they must not change state.
@@ -534,7 +563,6 @@
 
   // Renaming a library item. Until now the Library's Edit control was wired to
   // an `onEdit` prop the drawer never passed, so a default name was permanent.
-  let renameTarget = $state<{ id: string; name: string } | null>(null);
 
   function startRename(id: string) {
     const item =
@@ -949,6 +977,7 @@
 <div
   class="h-screen flex flex-col bg-[var(--color-bg-deep)]"
   class:hidden={!startupDone}
+  inert={overlayOpen}
 >
   <!-- Header -->
   <Header
@@ -1004,6 +1033,39 @@
         <span class="text-sm text-[var(--color-accent)]">{voiceProfileNotice}</span>
         <button
           onclick={() => voiceProfileNotice = null}
+          class="text-xs text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)]"
+        >
+          Dismiss
+        </button>
+      </div>
+    </div>
+  {/if}
+
+  <!-- Library index could not be read (never overwritten) or was restored from its backup -->
+  {#if libraryStore.loadError}
+    <div class="px-4 py-2 bg-[var(--color-error)]/10 border-b border-[var(--color-error)]/30" role="alert">
+      <div class="flex items-center justify-between gap-4 max-w-4xl mx-auto">
+        <span class="text-sm text-[var(--color-error)]">
+          Your voice library could not be opened, so it is read-only and nothing in it was changed.
+          {libraryResetError ? `(${libraryResetError})` : ''}
+        </span>
+        <button
+          onclick={handleResetDamagedLibrary}
+          class="shrink-0 text-xs text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] underline"
+          title="The unreadable index file is renamed and kept in the library folder; audio files are not touched."
+        >
+          Start a new library index
+        </button>
+      </div>
+    </div>
+  {:else if libraryStore.restoredFromBackup}
+    <div class="px-4 py-2 bg-[var(--color-warning)]/10 border-b border-[var(--color-warning)]/30" role="status">
+      <div class="flex items-center justify-between max-w-4xl mx-auto">
+        <span class="text-sm text-[var(--color-warning)]">
+          Your voice library index was damaged and has been restored from its backup. Changes made just before the problem may be missing.
+        </span>
+        <button
+          onclick={() => libraryStore.dismissRestoreNotice()}
           class="text-xs text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)]"
         >
           Dismiss
@@ -1306,15 +1368,20 @@
 <!-- Rename a library item -->
 {#if renameTarget}
   <div class="fixed inset-0 z-[60] flex items-center justify-center bg-black/50">
-    <div class="w-80 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-default)] p-4 space-y-3">
-      <p class="text-sm font-medium text-[var(--color-text-primary)]">Rename</p>
-      <!-- svelte-ignore a11y_autofocus -->
+    <!-- Escape cancels the rename only (the dialog claims it), not the Library behind it. -->
+    <div
+      class="w-80 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-default)] p-4 space-y-3"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="rename-title"
+      use:modalDialog={{ onClose: () => (renameTarget = null), initialFocus: 'input' }}
+    >
+      <h2 id="rename-title" class="text-sm font-medium text-[var(--color-text-primary)]">Rename</h2>
       <input
-        autofocus
+        aria-label="New name"
         bind:value={renameTarget.name}
         onkeydown={(e) => {
           if (e.key === 'Enter') commitRename();
-          if (e.key === 'Escape') renameTarget = null;
         }}
         class="w-full px-3 py-2 rounded-lg bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] text-sm text-[var(--color-text-primary)] focus:outline-none focus:border-[var(--color-accent)]"
       />

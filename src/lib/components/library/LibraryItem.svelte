@@ -6,19 +6,30 @@
 
   interface Props {
     item: LibraryItemType;
+    /**
+     * Playback URL for a saved item whose audio is not in memory yet. Saved
+     * audio is read from disk only when it is first played, not when the
+     * drawer opens.
+     */
+    loadAudio?: () => Promise<string | null>;
     onPlay?: () => void;
     onEdit?: () => void;
     onExport?: () => void;
     onUse?: () => void;
-    onDelete?: () => void;
+    /** Resolves when the delete finished (or failed; the parent reports that). */
+    onDelete?: () => void | Promise<void>;
   }
 
-  let { item, onPlay, onEdit, onExport, onUse, onDelete }: Props = $props();
+  let { item, loadAudio, onPlay, onEdit, onExport, onUse, onDelete }: Props = $props();
 
   let container: HTMLDivElement;
   let wavesurfer: WaveSurfer | null = null;
+  let loadedUrl = $state<string | null>(null);
   let isPlaying = $state(false);
+  let isLoading = $state(false);
+  let audioMissing = $state(false);
   let showMenu = $state(false);
+  let confirmingDelete = $state(false);
 
   const typeLabels: Record<LibraryItemType['type'], string> = {
     audio: 'Audio',
@@ -46,8 +57,10 @@
     wavesurfer.on('pause', () => isPlaying = false);
     wavesurfer.on('finish', () => isPlaying = false);
 
+    // Recent items already hold their audio in memory; saved items wait for play.
     if (item.audioUrl) {
-      wavesurfer.load(item.audioUrl);
+      loadedUrl = item.audioUrl;
+      wavesurfer.load(item.audioUrl).catch(() => {});
     }
   });
 
@@ -55,8 +68,29 @@
     wavesurfer?.destroy();
   });
 
-  function togglePlay() {
-    wavesurfer?.playPause();
+  async function togglePlay() {
+    if (!wavesurfer) return;
+    if (!loadedUrl) {
+      if (isLoading) return;
+      isLoading = true;
+      try {
+        const url = item.audioUrl || (await loadAudio?.()) || null;
+        if (!url) {
+          audioMissing = true;
+          return;
+        }
+        loadedUrl = url;
+        await wavesurfer.load(url);
+      } catch (e) {
+        console.error('[library] could not load audio:', e);
+        audioMissing = true;
+        loadedUrl = null;
+        return;
+      } finally {
+        isLoading = false;
+      }
+    }
+    wavesurfer.playPause();
     onPlay?.();
   }
 
@@ -87,8 +121,15 @@
   }
 
   function handleDelete() {
-    onDelete?.();
+    // Deleting a saved item also removes its audio and reference recording
+    // from disk, so it takes a second, explicit click.
     showMenu = false;
+    confirmingDelete = true;
+  }
+
+  async function confirmDelete() {
+    confirmingDelete = false;
+    await onDelete?.();
   }
 </script>
 
@@ -96,9 +137,10 @@
   <div class="flex items-center gap-3">
     <!-- Play Button -->
     <button
-      class="w-8 h-8 flex items-center justify-center rounded-full bg-[var(--color-accent)] text-white hover:bg-[var(--color-accent-hover)] transition-colors flex-shrink-0"
+      class="w-8 h-8 flex items-center justify-center rounded-full bg-[var(--color-accent)] text-[var(--color-on-accent)] hover:bg-[var(--color-accent-hover)] transition-colors flex-shrink-0"
       onclick={togglePlay}
-      aria-label={isPlaying ? 'Pause' : 'Play'}
+      aria-label={isPlaying ? `Pause ${item.name}` : `Play ${item.name}`}
+      disabled={isLoading}
     >
       {#if isPlaying}
         <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
@@ -112,7 +154,14 @@
     </button>
 
     <!-- Waveform -->
-    <div bind:this={container} class="flex-1 min-w-0"></div>
+    <div class="relative flex-1 min-w-0">
+      <div bind:this={container}></div>
+      {#if audioMissing}
+        <p class="absolute inset-0 flex items-center text-xs text-[var(--color-error)]">Audio file not found</p>
+      {:else if !loadedUrl && !isLoading}
+        <p class="absolute inset-0 flex items-center text-xs text-[var(--color-text-muted)]">Press play to load</p>
+      {/if}
+    </div>
 
     <!-- Info -->
     <div class="flex-shrink-0 text-right min-w-[120px]">
@@ -132,9 +181,11 @@
     <!-- Menu -->
     <div class="relative">
       <button
-        class="p-1.5 rounded text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-bg-hover)] opacity-0 group-hover:opacity-100 transition-opacity"
+        class="p-1.5 rounded text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-bg-hover)] opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 transition-opacity"
         onclick={handleMenuClick}
-        aria-label="More options"
+        aria-label="More options for {item.name}"
+        aria-haspopup="menu"
+        aria-expanded={showMenu}
       >
         <svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
           <path d="M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/>
@@ -174,6 +225,26 @@
       {/if}
     </div>
   </div>
+
+  {#if confirmingDelete}
+    <div class="mt-2 pl-11 flex items-center gap-2 text-xs" role="group" aria-label="Confirm delete">
+      <span class="text-[var(--color-text-secondary)]">
+        Delete “{item.name}”?{#if item.type === 'clone'} Its reference recording is deleted too.{/if}
+      </span>
+      <button
+        class="px-2 py-1 rounded bg-[var(--color-error)]/20 text-[var(--color-error)] hover:bg-[var(--color-error)]/30"
+        onclick={confirmDelete}
+      >
+        Delete
+      </button>
+      <button
+        class="px-2 py-1 rounded text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-hover)]"
+        onclick={() => (confirmingDelete = false)}
+      >
+        Keep
+      </button>
+    </div>
+  {/if}
 
   {#if item.comment}
     <p class="mt-2 text-xs text-[var(--color-text-muted)] truncate pl-11">

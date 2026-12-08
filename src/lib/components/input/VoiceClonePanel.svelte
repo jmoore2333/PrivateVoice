@@ -161,6 +161,7 @@
         <button
           class="w-4 h-4 rounded-full bg-[var(--color-bg-hover)] text-[var(--color-text-muted)] text-xs"
           title="Enter exactly what is said in the reference audio"
+          aria-label="Help: reference transcript"
           onclick={() => helpStore.open('voice-clone')}
         >
           ?

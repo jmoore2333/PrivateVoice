@@ -14,6 +14,7 @@
   import { MODEL_OPTIONS } from "$lib/stores/ttsStore.svelte";
   import { debugStore } from "$lib/stores/debugStore.svelte";
   import { isDefaultExportFolder } from "$lib/utils/exportFile";
+  import { modalDialog } from "$lib/actions/modalDialog";
 
   // Whisper state
   let whisperStatus = $state<WhisperStatus | null>(null);
@@ -349,6 +350,7 @@
     class="fixed inset-0 bg-black/60 backdrop-blur-sm z-50"
     onclick={() => settingsStore.close()}
     aria-label="Close settings"
+    tabindex="-1"
   ></button>
 
   <!-- Panel -->
@@ -356,10 +358,14 @@
     class="fixed inset-y-0 right-0 w-full max-w-md z-50
       bg-[var(--color-bg-surface)] border-l border-[var(--color-border-default)]
       shadow-2xl animate-slide-left overflow-y-auto"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="settings-title"
+    use:modalDialog={{ onClose: () => settingsStore.close() }}
   >
     <!-- Header -->
     <div class="sticky top-0 flex items-center justify-between p-4 border-b border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)]">
-      <h2 class="text-lg font-semibold text-[var(--color-text-primary)]">Settings</h2>
+      <h2 id="settings-title" class="text-lg font-semibold text-[var(--color-text-primary)]">Settings</h2>
       <button
         onclick={() => settingsStore.close()}
         class="p-2 rounded-lg text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-bg-hover)] transition-colors"

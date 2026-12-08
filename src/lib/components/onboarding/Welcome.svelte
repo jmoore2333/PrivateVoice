@@ -1,5 +1,6 @@
 <script lang="ts">
   import { settingsStore } from '$lib/stores/settingsStore.svelte';
+  import { modalDialog } from '$lib/actions/modalDialog';
 
   interface Props {
     onComplete: (selectedModel: string) => void;
@@ -42,10 +43,17 @@
 </script>
 
 <div class="fixed inset-0 bg-black/80 backdrop-blur-sm z-[100] flex items-center justify-center p-4">
-  <div class="w-full max-w-lg bg-[var(--color-bg-surface)] rounded-2xl shadow-2xl overflow-hidden">
+  <!-- Escape does not dismiss it: a model must be chosen first. -->
+  <div
+    class="w-full max-w-lg bg-[var(--color-bg-surface)] rounded-2xl shadow-2xl overflow-hidden"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="welcome-title"
+    use:modalDialog={{ initialFocus: '[data-welcome-start]' }}
+  >
     <!-- Header -->
     <div class="p-8 text-center border-b border-[var(--color-border-subtle)]">
-      <h1 class="text-3xl font-bold text-[var(--color-text-primary)] mb-2">
+      <h1 id="welcome-title" class="text-3xl font-bold text-[var(--color-text-primary)] mb-2">
         Welcome to PrivateVoice
       </h1>
       <p class="text-[var(--color-text-secondary)]">
@@ -92,6 +100,7 @@
                   ? 'border-[var(--color-accent)] bg-[var(--color-accent-muted)]'
                   : 'border-[var(--color-border-subtle)] bg-[var(--color-bg-elevated)] hover:border-[var(--color-border-default)]'}"
               onclick={() => selectedModel = model.id}
+              aria-pressed={selectedModel === model.id}
             >
               <div class="flex items-center justify-between">
                 <div>
@@ -114,6 +123,7 @@
     <!-- Footer -->
     <div class="p-6 border-t border-[var(--color-border-subtle)]">
       <button
+        data-welcome-start
         onclick={handleGetStarted}
         class="w-full py-3 rounded-lg bg-[var(--color-accent)] text-white font-medium hover:bg-[var(--color-accent-hover)] transition-colors"
       >

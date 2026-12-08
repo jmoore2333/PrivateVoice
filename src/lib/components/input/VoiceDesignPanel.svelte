@@ -118,6 +118,7 @@
       <button
         class="w-4 h-4 rounded-full bg-[var(--color-bg-hover)] text-[var(--color-text-muted)] text-xs"
         title="Describe the voice you want to create: gender, age, tone, accent, emotion, etc."
+        aria-label="Help: voice design"
         onclick={() => helpStore.open('voice-design')}
       >
         ?

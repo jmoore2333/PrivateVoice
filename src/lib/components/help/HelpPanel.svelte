@@ -1,5 +1,7 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { helpStore } from '$lib/stores/helpStore.svelte';
+  import { modalDialog } from '$lib/actions/modalDialog';
   import SpeakerGallery from './SpeakerGallery.svelte';
 
   // Collapsible sections
@@ -31,11 +33,15 @@
     };
   }
 
+  // Runs when Help opens on a section (a '?' button). expandedSections is read
+  // untracked: otherwise every later toggle re-ran this, re-opening the target
+  // section and scrolling back to it, so it could never be collapsed.
   $effect(() => {
     if (!helpStore.isOpen || !helpStore.targetSection) return;
     const id = helpStore.targetSection;
-    if (!expandedSections.has(id)) {
-      expandedSections = new Set([...expandedSections, id]);
+    const expanded = untrack(() => expandedSections);
+    if (!expanded.has(id)) {
+      expandedSections = new Set([...expanded, id]);
     }
     const target = sectionRefs[id];
     if (target) {
@@ -379,13 +385,20 @@ Navigation:
     class="fixed inset-0 bg-black/60 backdrop-blur-sm z-50"
     onclick={() => helpStore.close()}
     aria-label="Close help"
+    tabindex="-1"
   ></button>
 
   <!-- Panel -->
-  <div class="fixed inset-y-0 right-0 w-full max-w-lg z-50 bg-[var(--color-bg-surface)] border-l border-[var(--color-border-default)] shadow-2xl overflow-y-auto overflow-x-hidden animate-slide-left">
+  <div
+    class="fixed inset-y-0 right-0 w-full max-w-lg z-50 bg-[var(--color-bg-surface)] border-l border-[var(--color-border-default)] shadow-2xl overflow-y-auto overflow-x-hidden animate-slide-left"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="help-title"
+    use:modalDialog={{ onClose: () => helpStore.close() }}
+  >
     <!-- Header -->
     <div class="sticky top-0 flex items-center justify-between p-4 border-b border-[var(--color-border-subtle)] bg-[var(--color-bg-surface)]">
-      <h2 class="text-lg font-semibold text-[var(--color-text-primary)]">Help</h2>
+      <h2 id="help-title" class="text-lg font-semibold text-[var(--color-text-primary)]">Help</h2>
       <button
         onclick={() => helpStore.close()}
         class="p-2 rounded-lg text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-bg-hover)] transition-colors"
