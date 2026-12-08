@@ -1,22 +1,39 @@
 """PrivateVoice inference wrapper (Qwen3-TTS on MPS/CUDA/CPU)."""
 
-import signal
-import threading
-import torch
-import numpy as np
-from typing import Optional
-import soundfile as sf
 import io
 import logging
+import os
+import signal
+import sys
+import threading
+from contextlib import contextmanager
+from typing import Callable, Optional
+
+import numpy as np
+import soundfile as sf
+import torch
 
 from qwen_tts import Qwen3TTSModel
 
+from .audio_io import decode_reference_audio, resample_audio
 from .device import DeviceConfig, get_device_config, synchronize_device, clear_cache
+from .model_registry import QWEN_MODEL_SPECS, resolve_model
+from .operations import OperationCancelled
 
 # Ignore SIGPIPE to prevent broken pipe crashes during stdout writes
 # (SIGPIPE does not exist on Windows)
 if hasattr(signal, 'SIGPIPE'):
     signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+
+# qwen_tts imports onnxruntime. ORT_DISABLE_TELEMETRY (set in __init__) stops
+# its 1DS telemetry; this call additionally covers the legacy Windows ETW
+# provider. Only touch the module if qwen_tts really loaded it.
+_ort = sys.modules.get("onnxruntime")
+if _ort is not None:
+    try:
+        _ort.disable_telemetry_events()
+    except Exception:  # pragma: no cover - best effort
+        pass
 
 logger = logging.getLogger("tts_server")
 
@@ -28,14 +45,73 @@ PRESET_SPEAKERS = [
     "serena", "sohee", "uncle_fu", "vivian"
 ]
 
-# Model IDs on HuggingFace
-MODEL_IDS = {
-    "0.6b": "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
-    "0.6b-base": "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
-    "1.7b": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
-    "1.7b-design": "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
-    "1.7b-base": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+# Model IDs on HuggingFace (pinned revisions live in model_registry)
+MODEL_IDS = {key: spec.repo_id for key, spec in QWEN_MODEL_SPECS.items()}
+
+# Which generation modes each model supports.
+MODEL_CAPABILITIES: dict[str, tuple[str, ...]] = {
+    key: spec.modes for key, spec in QWEN_MODEL_SPECS.items()
 }
+
+_MODE_REQUIREMENTS = {
+    "custom-voice": "Custom Voice needs a CustomVoice model (0.6B or 1.7B)",
+    "voice-clone": "Voice Clone needs a Base model (0.6B Base or 1.7B Base)",
+    "voice-design": "Voice Design needs the 1.7B VoiceDesign model",
+}
+
+# On MPS, return cached allocator blocks to the system every N talker steps.
+# The KV cache is rebuilt with torch.cat on every step and the MPS caching
+# allocator keeps the freed blocks, so a long take grew to 9.9 GiB (314 chars)
+# and 25.6 GiB (629 chars) on 0.6B. Clearing every 25 steps measured 7.1 GiB
+# peak, a faster run and bit-identical audio.
+MPS_CACHE_CLEAR_INTERVAL = 25
+
+# MPEG-2 Layer III (16/22.05/24 kHz) tops out at 160 kbps, so higher bitrates
+# are encoded as MPEG-1 at 48 kHz.
+MP3_MPEG2_MAX_BITRATE = 160
+MP3_HIGH_BITRATE_SAMPLE_RATE = 48000
+
+
+class ModelNotLoadedError(RuntimeError):
+    def __init__(self):
+        super().__init__("No model is loaded. Load a model first.")
+
+
+class ModelCompatibilityError(RuntimeError):
+    """The loaded model cannot run the requested mode. The message is user-facing."""
+
+
+def mode_supported(model_id: Optional[str], mode: str) -> bool:
+    return mode in MODEL_CAPABILITIES.get(model_id or "", ())
+
+
+def require_mode(model_id: Optional[str], mode: str) -> None:
+    if not mode_supported(model_id, mode):
+        requirement = _MODE_REQUIREMENTS.get(mode, f"Mode '{mode}' is not supported")
+        raise ModelCompatibilityError(f"{requirement}; the loaded model is '{model_id}'.")
+
+
+_STDIO_LOCK = threading.Lock()
+
+
+@contextmanager
+def _quiet_stdio():
+    """Silence stdout/stderr while transformers loads weights.
+
+    Added in 35353ba to stop broken-pipe crashes from load-time chatter. The
+    lock makes swaps strictly nested, so the saved streams are always the real
+    ones (two overlapping loads used to restore each other's closed devnull).
+    """
+    with _STDIO_LOCK:
+        saved_out, saved_err = sys.stdout, sys.stderr
+        with open(os.devnull, "w") as devnull:
+            sys.stdout = devnull
+            sys.stderr = devnull
+            try:
+                yield
+            finally:
+                sys.stdout = saved_out
+                sys.stderr = saved_err
 
 
 class TTSModel:
@@ -46,77 +122,81 @@ class TTSModel:
         self.model: Optional[Qwen3TTSModel] = None
         self.config: Optional[DeviceConfig] = None
         self._loaded = False
+        self._lock = threading.RLock()
+        self._hook_handle = None
+        self._active_cancel: Optional[threading.Event] = None
+        self._steps = 0
+        self._periodic_cache_clear = False
 
     @property
     def is_loaded(self) -> bool:
         return self._loaded
 
-    def load(self, model_id: Optional[str] = None) -> None:
-        """Load the TTS model with MPS-compatible settings.
+    def load(
+        self,
+        model_id: Optional[str] = None,
+        on_progress: Optional[Callable[[int, int], None]] = None,
+        on_download_start: Optional[Callable[[], None]] = None,
+    ) -> None:
+        """Load (or switch to) a pinned model.
 
-        Two-phase process:
-        1. Download model files via snapshot_download (with progress tracking)
-        2. Load model into memory from the local snapshot
+        1. Resolve the pinned snapshot: cached files are verified offline;
+           missing files are downloaded from the pinned commit.
+        2. Only then unload the current model, so a failed download or
+           integrity check leaves the working model in place.
+        3. Load from the verified local directory with local_files_only=True.
         """
-        import os
-        import sys
-        from huggingface_hub import snapshot_download
-        from .download_tracker import get_download_tracker, create_hf_tqdm_class
+        from .download_tracker import get_download_tracker
 
-        if model_id:
-            self.model_id = model_id
+        target = model_id or self.model_id
+        spec = QWEN_MODEL_SPECS.get(target)
+        if spec is None:
+            raise ValueError(f"Unknown model ID: {target}. Available: {list(MODEL_IDS)}")
 
-        # Unload existing model first
-        if self._loaded:
-            self.unload()
+        with self._lock:
+            tracker = get_download_tracker()
 
-        self.config = get_device_config()
-        hf_model_id = MODEL_IDS.get(self.model_id, MODEL_IDS["0.6b"])
+            def download_started() -> None:
+                tracker.start_session(file_name=spec.label, total_bytes=spec.total_bytes)
+                if on_download_start is not None:
+                    on_download_start()
 
-        # Phase 1: Download model files with progress tracking
-        tracker = get_download_tracker()
-        tracker.start_session()
+            def progress(done: int, total: int) -> None:
+                tracker.set_bytes(done, total)
+                if on_progress is not None:
+                    on_progress(done, total)
 
-        logger.info(f"Downloading model {hf_model_id}...")
-        try:
-            local_path = snapshot_download(
-                repo_id=hf_model_id,
-                tqdm_class=create_hf_tqdm_class(),
-            )
-            tracker.complete_download()
-        except Exception:
-            tracker.error(f"Failed to download {hf_model_id}")
-            raise
+            logger.info("Resolving %s (%s@%s)", spec.label, spec.repo_id, spec.revision[:8])
+            try:
+                local_path = resolve_model(spec, on_progress=progress, on_download_start=download_started)
+            except Exception as exc:
+                if tracker.is_downloading():
+                    tracker.error(str(exc))
+                raise
+            if tracker.is_downloading():
+                tracker.complete_download()
 
-        # Phase 2: Load model from local snapshot
-        logger.info(f"Loading model {hf_model_id} on {self.config.device}...")
+            if self._loaded:
+                self.unload()
 
-        # Suppress stdout/stderr during model loading to prevent broken pipe errors
-        # HuggingFace/transformers prints a lot of output that can overwhelm the pipe
-        old_stdout = sys.stdout
-        old_stderr = sys.stderr
-        try:
-            # Redirect to devnull during heavy loading
-            with open(os.devnull, 'w') as devnull:
-                sys.stdout = devnull
-                sys.stderr = devnull
-
-                # Load model from local path with MPS-compatible settings
-                self.model = Qwen3TTSModel.from_pretrained(
-                    local_path,
-                    device_map=self.config.device_map,
-                    dtype=self.config.dtype,
-                    attn_implementation=self.config.attn_implementation,
+            config = get_device_config()
+            logger.info("Loading %s on %s...", spec.label, config.device)
+            with _quiet_stdio():
+                model = Qwen3TTSModel.from_pretrained(
+                    str(local_path),
+                    device_map=config.device_map,
+                    dtype=config.dtype,
+                    attn_implementation=config.attn_implementation,
+                    local_files_only=True,
                 )
-        finally:
-            # Restore stdout/stderr
-            sys.stdout = old_stdout
-            sys.stderr = old_stderr
 
-        self._silence_pad_token_warning()
-
-        self._loaded = True
-        logger.info(f"Model loaded successfully on {self.config.device}")
+            self.model = model
+            self.config = config
+            self.model_id = target
+            self._silence_pad_token_warning()
+            self._install_generation_hook()
+            self._loaded = True
+            logger.info("Model loaded successfully on %s", config.device)
 
     def _silence_pad_token_warning(self) -> None:
         """Pre-set the talker's pad_token_id so transformers stops warning about it.
@@ -152,51 +232,82 @@ class TTSModel:
         except Exception as e:  # pragma: no cover - defensive
             logger.debug("Could not pre-set pad_token_id: %s", e)
 
+    def _install_generation_hook(self) -> None:
+        """Hook every talker step for cancellation and MPS cache trimming.
+
+        qwen_tts builds the talker's generate() kwargs itself, so neither a
+        StoppingCriteria nor a streamer can be passed through. A forward
+        pre-hook on the talker runs once per generated codec frame, which is
+        the earliest safe point to stop (measured: 0.37 s after cancel on a
+        real 0.6B generation).
+        """
+        self._remove_generation_hook()
+        self._periodic_cache_clear = bool(self.config and self.config.device == "mps")
+        talker = getattr(getattr(self.model, "model", None), "talker", None)
+        register = getattr(talker, "register_forward_pre_hook", None)
+        if not callable(register):
+            logger.warning(
+                "qwen_tts talker not found: cancel will take effect only when the current take ends"
+            )
+            return
+        try:
+            self._hook_handle = register(self._before_talker_step, with_kwargs=True)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("Could not install the generation hook (%s); cancel will be delayed", exc)
+            self._hook_handle = None
+
+    def _remove_generation_hook(self) -> None:
+        handle, self._hook_handle = self._hook_handle, None
+        if handle is not None:
+            try:
+                handle.remove()
+            except Exception:  # pragma: no cover - defensive
+                pass
+
+    def _before_talker_step(self, module, args, kwargs):
+        cancel = self._active_cancel
+        if cancel is not None and cancel.is_set():
+            raise OperationCancelled()
+        self._steps += 1
+        if self._periodic_cache_clear and self._steps % MPS_CACHE_CLEAR_INTERVAL == 0:
+            try:
+                torch.mps.empty_cache()
+            except Exception:  # pragma: no cover - never fail a take on cleanup
+                pass
+        return None
+
+    @contextmanager
+    def _generation(self, mode: str, cancel_event: Optional[threading.Event]):
+        if not self._loaded or self.model is None:
+            raise ModelNotLoadedError()
+        require_mode(self.model_id, mode)
+        if cancel_event is not None and cancel_event.is_set():
+            raise OperationCancelled()
+        self._active_cancel = cancel_event
+        self._steps = 0
+        try:
+            yield
+        finally:
+            self._active_cancel = None
+
     def unload(self) -> None:
         """Unload the model and free memory."""
-        if self.model is not None:
-            del self.model
-            self.model = None
+        with self._lock:
+            self._remove_generation_hook()
+            if self.model is not None:
+                del self.model
+                self.model = None
 
-        if self.config:
-            clear_cache(self.config.device)
+            if self.config:
+                clear_cache(self.config.device)
 
-        self._loaded = False
-        logger.info("Model unloaded")
+            self._loaded = False
+            logger.info("Model unloaded")
 
     @staticmethod
     def _load_audio_from_bytes(audio_bytes: bytes) -> tuple[np.ndarray, int]:
-        """Decode audio bytes into a numpy array + sample rate.
-
-        Works entirely in-memory (no temp files) to avoid Windows file-locking
-        issues with NamedTemporaryFile that cause [Errno 22] Invalid argument.
-        """
-        buf = io.BytesIO(audio_bytes)
-
-        # Try soundfile first (handles WAV, FLAC, OGG)
-        try:
-            data, sr = sf.read(buf)
-            # Ensure mono float32
-            if data.ndim > 1:
-                data = data.mean(axis=1)
-            logger.info(f"Loaded reference audio via soundfile ({sr}Hz, {len(data)} samples)")
-            return data.astype(np.float32), sr
-        except Exception as e:
-            logger.debug(f"soundfile couldn't read audio: {e}")
-
-        # Fall back to librosa (handles WebM, MP3, etc. via ffmpeg/audioread)
-        try:
-            import librosa
-            buf.seek(0)
-            data, sr = librosa.load(buf, sr=None, mono=True)
-            logger.info(f"Loaded reference audio via librosa ({sr}Hz, {len(data)} samples)")
-            return data.astype(np.float32), sr
-        except Exception as e:
-            logger.warning(f"librosa couldn't read audio: {e}")
-
-        raise RuntimeError(
-            "Could not decode reference audio. Please upload a WAV file."
-        )
+        """Decode reference audio in memory (format and duration checked)."""
+        return decode_reference_audio(audio_bytes)
 
     @staticmethod
     def _set_seed(seed: int) -> None:
@@ -219,6 +330,7 @@ class TTSModel:
         sample_rate: Optional[int] = None,
         bit_depth: int = 16,
         channels: int = 1,
+        cancel_event: Optional[threading.Event] = None,
     ) -> tuple[bytes, str]:
         """
         Generate speech using a preset speaker voice.
@@ -230,34 +342,33 @@ class TTSModel:
             language: Language for synthesis
             output_format: Output audio format ("wav" or "mp3")
             mp3_bitrate: MP3 bitrate in kbps (128/192/256/320). Ignored for WAV.
+            cancel_event: When set, the take stops at the next talker step.
 
         Returns:
             Tuple of (audio bytes, media type)
         """
-        if not self._loaded:
-            raise RuntimeError("Model not loaded. Call load() first.")
-
         if speaker not in PRESET_SPEAKERS:
             raise ValueError(f"Unknown speaker: {speaker}. Available: {PRESET_SPEAKERS}")
 
-        generate_kwargs = {
-            "text": text,
-            "language": language,
-            "speaker": speaker,
-            "instruct": instruction if instruction else None,
-        }
-        if stable_lead_in:
-            # Reduce front-loaded disfluency/hallucinated lead-ins.
-            generate_kwargs["non_streaming_mode"] = False
-            generate_kwargs["subtalker_dosample"] = False
+        with self._generation("custom-voice", cancel_event):
+            generate_kwargs = {
+                "text": text,
+                "language": language,
+                "speaker": speaker,
+                "instruct": instruction if instruction else None,
+            }
+            if stable_lead_in:
+                # Reduce front-loaded disfluency/hallucinated lead-ins.
+                generate_kwargs["non_streaming_mode"] = False
+                generate_kwargs["subtalker_dosample"] = False
 
-        if seed is not None:
-            self._set_seed(seed)
+            if seed is not None:
+                self._set_seed(seed)
 
-        with torch.no_grad():
-            wavs, sr = self.model.generate_custom_voice(**generate_kwargs)
+            with torch.no_grad():
+                wavs, sr = self.model.generate_custom_voice(**generate_kwargs)
 
-        synchronize_device(self.config.device)
+            synchronize_device(self.config.device)
         return self.audio_to_format(
             wavs[0],
             sr,
@@ -281,36 +392,34 @@ class TTSModel:
         sample_rate: Optional[int] = None,
         bit_depth: int = 16,
         channels: int = 1,
+        cancel_event: Optional[threading.Event] = None,
     ) -> tuple[bytes, str]:
         """
         Generate speech by cloning a reference voice.
 
         Args:
             text: The text to synthesize
-            reference_audio: Reference audio bytes (WAV format)
+            reference_audio: Reference audio bytes (WAV, FLAC, Ogg or MP3)
             reference_text: Transcript of the reference audio
             language: Language for synthesis
-            x_vector_only_mode: When True, use only the x-vector from reference
-                audio (ignores reference_text). Lower quality but doesn't
-                require a transcript.
+            x_vector_only_mode: When True, use only the speaker embedding
+                (x-vector) of the reference audio and ignore reference_text.
+                Lower similarity, but no transcript is needed.
             output_format: Output audio format ("wav" or "mp3")
             mp3_bitrate: MP3 bitrate in kbps (128/192/256/320). Ignored for WAV.
+            cancel_event: When set, the take stops at the next talker step.
 
         Returns:
             Tuple of (audio bytes, media type)
         """
-        if not self._loaded:
-            raise RuntimeError("Model not loaded. Call load() first.")
+        with self._generation("voice-clone", cancel_event):
+            ref_audio_np, ref_sr = self._load_audio_from_bytes(reference_audio)
+            logger.info(
+                "Voice clone: reference %.1f s at %d Hz, mode=%s, device=%s",
+                ref_audio_np.shape[0] / ref_sr, ref_sr,
+                "x-vector" if x_vector_only_mode else "icl", self.config.device,
+            )
 
-        effective_ref_text = "" if x_vector_only_mode else reference_text
-
-        # Load audio into memory (avoids Windows temp file locking issues)
-        logger.info(f"[vc step 1/5] Loading reference audio ({len(reference_audio)} bytes)...")
-        ref_audio_np, ref_sr = self._load_audio_from_bytes(reference_audio)
-        logger.info(f"[vc step 2/5] Reference audio loaded: shape={ref_audio_np.shape}, sr={ref_sr}, dtype={ref_audio_np.dtype}")
-
-        logger.info(f"[vc step 3/5] Starting voice clone inference on {self.config.device}...")
-        try:
             if seed is not None:
                 self._set_seed(seed)
             with torch.no_grad():
@@ -318,22 +427,13 @@ class TTSModel:
                     text=text,
                     language=language,
                     ref_audio=(ref_audio_np, ref_sr),
-                    ref_text=effective_ref_text,
+                    # qwen_tts ignores the transcript in x-vector mode; passing
+                    # the flag is what actually selects that mode.
+                    ref_text=None if x_vector_only_mode else reference_text,
+                    x_vector_only_mode=bool(x_vector_only_mode),
                 )
-        except OSError as e:
-            import traceback
-            tb = traceback.format_exc()
-            logger.error(f"[vc step 3/5] OSError during inference: {e}\n{tb}")
-            raise
-        except Exception as e:
-            import traceback
-            tb = traceback.format_exc()
-            logger.error(f"[vc step 3/5] Error during inference: {type(e).__name__}: {e}\n{tb}")
-            raise
 
-        logger.info(f"[vc step 4/5] Inference complete, got {len(wavs)} wav(s), sr={sr}")
-        synchronize_device(self.config.device)
-        logger.info("[vc step 5/5] Converting output to audio format...")
+            synchronize_device(self.config.device)
         return self.audio_to_format(
             wavs[0],
             sr,
@@ -356,6 +456,7 @@ class TTSModel:
         sample_rate: Optional[int] = None,
         bit_depth: int = 16,
         channels: int = 1,
+        cancel_event: Optional[threading.Event] = None,
     ) -> tuple[bytes, str]:
         """
         Generate speech with a novel voice from natural language description.
@@ -368,33 +469,29 @@ class TTSModel:
             language: Language for synthesis
             output_format: Output audio format ("wav" or "mp3")
             mp3_bitrate: MP3 bitrate in kbps (128/192/256/320). Ignored for WAV.
+            cancel_event: When set, the take stops at the next talker step.
 
         Returns:
             Tuple of (audio bytes, media type)
         """
-        if not self._loaded:
-            raise RuntimeError("Model not loaded. Call load() first.")
+        with self._generation("voice-design", cancel_event):
+            generate_kwargs = {
+                "text": text,
+                "language": language,
+                "instruct": voice_description,
+            }
+            if stable_lead_in:
+                # Match Custom Voice stabilization for short lead-in filler reduction.
+                generate_kwargs["non_streaming_mode"] = False
+                generate_kwargs["subtalker_dosample"] = False
 
-        if "design" not in self.model_id.lower() and "1.7b" not in self.model_id:
-            raise RuntimeError("Voice Design requires the 1.7B-VoiceDesign model")
+            if seed is not None:
+                self._set_seed(seed)
 
-        generate_kwargs = {
-            "text": text,
-            "language": language,
-            "instruct": voice_description,
-        }
-        if stable_lead_in:
-            # Match Custom Voice stabilization for short lead-in filler reduction.
-            generate_kwargs["non_streaming_mode"] = False
-            generate_kwargs["subtalker_dosample"] = False
+            with torch.no_grad():
+                wavs, sr = self.model.generate_voice_design(**generate_kwargs)
 
-        if seed is not None:
-            self._set_seed(seed)
-
-        with torch.no_grad():
-            wavs, sr = self.model.generate_voice_design(**generate_kwargs)
-
-        synchronize_device(self.config.device)
+            synchronize_device(self.config.device)
         return self.audio_to_format(
             wavs[0],
             sr,
@@ -408,16 +505,19 @@ class TTSModel:
     def _prepare_audio(self, audio, sample_rate: int) -> tuple[np.ndarray, int]:
         """Normalize audio tensor/array to float32 numpy."""
         if isinstance(audio, torch.Tensor):
-            audio_np = audio.cpu().numpy()
+            audio_np = audio.detach().cpu().float().numpy()
         else:
-            audio_np = np.array(audio)
+            audio_np = np.asarray(audio)
 
         audio_np = audio_np.squeeze()
 
         if audio_np.dtype != np.float32:
             audio_np = audio_np.astype(np.float32)
 
-        max_val = np.abs(audio_np).max()
+        if audio_np.ndim > 1:
+            audio_np = audio_np.mean(axis=-1)
+
+        max_val = float(np.abs(audio_np).max()) if audio_np.size else 0.0
         if max_val > 1.0:
             audio_np = audio_np / max_val
 
@@ -434,17 +534,16 @@ class TTSModel:
         """Convert audio tensor/array to WAV bytes."""
         audio_np, sr = self._prepare_audio(audio, sample_rate)
 
-        if audio_np.ndim > 1:
-            audio_np = audio_np.mean(axis=1)
-
         if target_sample_rate and target_sample_rate != sr:
             import librosa
 
+            # soxr_hq: "kaiser_best" needs resampy, which is not installed, so
+            # every non-native rate used to fail after the whole generation.
             audio_np = librosa.resample(
                 audio_np,
                 orig_sr=sr,
                 target_sr=target_sample_rate,
-                res_type="kaiser_best",
+                res_type="soxr_hq",
             )
             sr = target_sample_rate
 
@@ -468,13 +567,21 @@ class TTSModel:
         return buffer.read()
 
     def _audio_to_mp3(self, audio, sample_rate: int, bitrate: int = 192) -> bytes:
-        """Convert audio tensor/array to MP3 bytes using lameenc."""
+        """Convert audio tensor/array to MP3 bytes using lameenc.
+
+        Qwen3-TTS outputs 24 kHz, which LAME can only encode as MPEG-2
+        Layer III (max 160 kbps). For 192/256/320 kbps the audio is resampled
+        to 48 kHz first so the file really has the requested bitrate.
+        """
         import lameenc
 
         audio_np, sr = self._prepare_audio(audio, sample_rate)
+        if bitrate > MP3_MPEG2_MAX_BITRATE and sr < 32000:
+            audio_np = resample_audio(audio_np, sr, MP3_HIGH_BITRATE_SAMPLE_RATE)
+            sr = MP3_HIGH_BITRATE_SAMPLE_RATE
 
         # lameenc expects int16 PCM
-        pcm_data = (audio_np * 32767).astype(np.int16).tobytes()
+        pcm_data = (np.clip(audio_np, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
 
         encoder = lameenc.Encoder()
         encoder.set_bit_rate(bitrate)
@@ -511,9 +618,6 @@ class TTSModel:
 # Global model instance
 _model: Optional[TTSModel] = None
 
-# Cancellation flag for generation requests
-_cancel_event = threading.Event()
-
 
 def get_model() -> TTSModel:
     """Get or create the global model instance."""
@@ -521,18 +625,3 @@ def get_model() -> TTSModel:
     if _model is None:
         _model = TTSModel()
     return _model
-
-
-def request_cancel() -> None:
-    """Signal that the current generation should be cancelled."""
-    _cancel_event.set()
-
-
-def clear_cancel() -> None:
-    """Clear the cancellation flag (called before starting generation)."""
-    _cancel_event.clear()
-
-
-def is_cancelled() -> bool:
-    """Check whether cancellation has been requested."""
-    return _cancel_event.is_set()
