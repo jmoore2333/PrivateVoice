@@ -18,11 +18,13 @@
         "height": 800,
         "minWidth": 900,
         "minHeight": 650,
-        "maximized": true
+        "maximized": true,
+        "dragDropEnabled": false
       }
     ],
     "security": {
-      "csp": "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; object-src 'none'; connect-src 'self' blob: http://127.0.0.1:8765 ws://127.0.0.1:8765 http://localhost:8765 ws://localhost:8765 http://localhost:1420 ws://localhost:1421 http://localhost:9223 ws://localhost:9223 http://127.0.0.1:9223 ws://127.0.0.1:9223 https://tauri.localhost tauri://localhost; img-src 'self' data: blob: asset: https://asset.localhost; media-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self';"
+      "csp": "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; object-src 'none'; connect-src 'self' ipc: http://ipc.localhost blob: http://127.0.0.1:8765 http://127.0.0.1:8766 http://127.0.0.1:8767 http://127.0.0.1:8768 http://127.0.0.1:8769 http://127.0.0.1:8770; img-src 'self' data: blob:; media-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'",
+      "devCsp": "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; object-src 'none'; connect-src 'self' ipc: http://ipc.localhost blob: http://127.0.0.1:8765 http://127.0.0.1:8766 http://127.0.0.1:8767 http://127.0.0.1:8768 http://127.0.0.1:8769 http://127.0.0.1:8770 http://localhost:1420 ws://localhost:1420 ws://localhost:1421 http://127.0.0.1:9223 ws://127.0.0.1:9223 http://localhost:9223 ws://localhost:9223; img-src 'self' data: blob:; media-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'"
     }
   },
   "bundle": {
