@@ -413,3 +413,53 @@ test.describe('Issue #11 — saved voice in Custom Voice', () => {
     await expect(page.getByText(/Unknown speaker/)).toHaveCount(0);
   });
 });
+
+// =============================================================================
+// READ-ONLY LIBRARY BANNER — Try again vs. Start a new index
+// =============================================================================
+
+test.describe('Library that could not be opened', () => {
+  test('a damaged index offers Try again and Start a new library index', async ({ page }) => {
+    await setupLibraryMocks(page, { files: { 'library/index.json': '{"truncated": ' } });
+    await setupBypassOnboarding(page);
+    await navigateAndWait(page);
+
+    await expect(page.getByText(/voice library index is damaged/)).toBeVisible();
+    await expect(page.getByTestId('library-retry')).toBeVisible();
+    await expect(page.getByTestId('library-reset-index')).toBeVisible();
+  });
+
+  test('a read failure offers only Try again, which reopens the library once it can be read', async ({ page }) => {
+    const items: SeedItem[] = [
+      { id: 'kept-1', type: 'audio', name: 'Kept Clip', createdAt: '2026-08-15T00:00:00.000Z' },
+    ];
+    await setupLibraryMocks(page, { files: libraryFiles(items) });
+    // Every exists() on the library folder fails until the test lifts it.
+    await page.addInitScript(() => {
+      (window as any).__failLibraryDir = true;
+      const internals = (window as any).__TAURI_INTERNALS__;
+      const original = internals.invoke;
+      internals.invoke = async (cmd: string, args?: any, options?: any) => {
+        if (cmd === 'plugin:fs|exists' && args?.path === 'library' && (window as any).__failLibraryDir) {
+          throw new Error('EIO: input/output error');
+        }
+        return original(cmd, args, options);
+      };
+    });
+    await setupBypassOnboarding(page);
+    await navigateAndWait(page);
+
+    await expect(page.getByText(/voice library could not be read just now/)).toBeVisible();
+    await expect(page.getByTestId('library-reset-index')).toHaveCount(0);
+
+    await page.evaluate(() => ((window as any).__failLibraryDir = false));
+    await page.getByTestId('library-retry').click();
+
+    await expect(page.getByTestId('library-retry')).toHaveCount(0);
+    await openLibraryDrawer(page);
+    await page.getByRole('button', { name: /Audio \(/ }).click();
+    await expect(page.getByText('Kept Clip')).toBeVisible();
+    // Nothing was set aside or rewritten.
+    expect((await mockFilePaths(page)).filter((p) => p.includes('damaged'))).toEqual([]);
+  });
+});
