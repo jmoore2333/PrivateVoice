@@ -363,7 +363,7 @@
     stopHealthPoll();
     try {
       if (!startupDone) {
-        appStore.setStartupPhase("initializing", "Starting Python environment...");
+        appStore.resetStartup("Starting Python environment...");
       }
       const accessToken = await invoke<string>("get_tts_access_token");
       ttsClient.setAccessToken(accessToken);
@@ -472,7 +472,7 @@
   }
 
   function handleRetry() {
-    appStore.setStartupPhase("initializing", "Retrying...");
+    appStore.resetStartup("Retrying...");
     startServer();
   }
 
