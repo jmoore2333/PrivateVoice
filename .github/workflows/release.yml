@@ -223,45 +223,17 @@ jobs:
         with:
           args: ${{ matrix.args }}
 
-      # tauri-action reports the bundle paths as a JSON array. On macOS that is
-      # the .app directory, which it also packs into <name>.app.tar.gz next to
-      # it; the release has always shipped that archive as
-      # PrivateVoice_<arch>.app.tar.gz, so keep that name.
+      # tauri-action reports the bundle paths as a JSON array. The script copies
+      # the installers (and, on macOS, the .app.tar.gz as
+      # PrivateVoice_<arch>.app.tar.gz) into release-assets/. It strips the CRLF
+      # line endings the native jq.exe writes under Git Bash on Windows;
+      # ci.yml runs scripts/test-collect-installers.sh on all three runners.
       - name: Collect installers
         shell: bash
         env:
           ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
           APP_ARCH: ${{ matrix.app_arch }}
-        run: |
-          set -euo pipefail
-          if [ -z "$ARTIFACT_PATHS" ]; then
-            echo "::error::tauri-action reported no build artifacts"
-            exit 1
-          fi
-          mkdir -p release-assets
-          count=0
-          while IFS= read -r f; do
-            [ -n "$f" ] || continue
-            if command -v cygpath >/dev/null 2>&1; then f="$(cygpath -u "$f")"; fi
-            if [ -d "$f" ]; then
-              case "$f" in
-                *.app)
-                  [ -f "$f.tar.gz" ] || { echo "::error::$f.tar.gz was not created"; exit 1; }
-                  cp -- "$f.tar.gz" "release-assets/PrivateVoice_${APP_ARCH}.app.tar.gz"
-                  count=$((count + 1))
-                  ;;
-                *) echo "Skipping directory $f" ;;
-              esac
-              continue
-            fi
-            case "$f" in
-              *.sig) echo "Skipping signature file $f"; continue ;;
-            esac
-            cp -- "$f" release-assets/
-            count=$((count + 1))
-          done < <(printf '%s' "$ARTIFACT_PATHS" | jq -r '.[]')
-          [ "$count" -gt 0 ] || { echo "::error::No installers were collected"; exit 1; }
-          ls -l release-assets
+        run: bash scripts/collect-installers.sh "$ARTIFACT_PATHS" "$APP_ARCH" release-assets
 
       - name: Upload installers for the release job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
