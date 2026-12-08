@@ -2,89 +2,176 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 fn main() {
-    println!("cargo:rerun-if-changed=../python/requirements.txt");
-    println!("cargo:rerun-if-changed=../python/requirements.sha256");
-    println!("cargo:rerun-if-changed=resources/requirements.txt");
+    for path in [
+        "../python/uv.lock",
+        "../python/pyproject.toml",
+        "../python/tts_server",
+        "../scripts/uv-version.txt",
+        "resources/.stage-info",
+        "resources/.uv-target",
+        "resources/tts_server",
+        "resources/runtime",
+    ] {
+        println!("cargo:rerun-if-changed={}", path);
+    }
 
-    verify_requirements_integrity();
+    verify_staged_resources();
     tauri_build::build()
 }
 
-fn verify_requirements_integrity() {
-    let profile = std::env::var("PROFILE").unwrap_or_default();
-    if profile != "release" {
+/// Release builds must bundle resources staged by scripts/stage-resources.sh
+/// (or .ps1) for this exact target and from the current sources. Debug builds
+/// run the Python server from python/.venv and skip this.
+fn verify_staged_resources() {
+    if std::env::var("PROFILE").unwrap_or_default() != "release" {
         return;
     }
+    let manifest_dir =
+        PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is not set"));
+    let project_root = manifest_dir.parent().expect("no project root");
+    let resources = manifest_dir.join("resources");
+    let restage =
+        "Run scripts/stage-resources.sh (or .\\scripts\\stage-resources.ps1) for this target, \
+                   or scripts/build-release.sh.";
 
-    let manifest_dir = PathBuf::from(
-        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is not set"),
-    );
-    let project_root = manifest_dir
-        .parent()
-        .expect("Failed to resolve project root from CARGO_MANIFEST_DIR");
-
-    let source_requirements = project_root.join("python").join("requirements.txt");
-    let expected_hash_file = project_root.join("python").join("requirements.sha256");
-    let staged_requirements = manifest_dir.join("resources").join("requirements.txt");
-
-    if !source_requirements.exists() {
-        panic!(
-            "Missing {}",
-            source_requirements.display()
-        );
-    }
-    if !expected_hash_file.exists() {
-        panic!(
-            "Missing {}. Run ./scripts/update-requirements-hash.sh after dependency updates.",
-            expected_hash_file.display()
-        );
-    }
-    if !staged_requirements.exists() {
-        panic!(
-            "Missing {}. Stage resources before release builds (./scripts/build-release.sh or .\\scripts\\build-release.ps1).",
-            staged_requirements.display()
-        );
+    let target = std::env::var("TARGET").expect("TARGET is not set");
+    if target == "x86_64-apple-darwin" {
+        panic!("Intel Macs are not supported: build for aarch64-apple-darwin.");
     }
 
-    let source_hash = file_sha256(&source_requirements);
-    let expected_hash = parse_expected_hash(&expected_hash_file);
-    if source_hash != expected_hash {
+    let stage_info = read_kv(&resources.join(".stage-info"))
+        .unwrap_or_else(|| panic!("Missing src-tauri/resources/.stage-info. {}", restage));
+    let get = |key: &str| {
+        stage_info
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| {
+                panic!(
+                    "src-tauri/resources/.stage-info has no '{}'. {}",
+                    key, restage
+                )
+            })
+    };
+
+    if get("target") != target {
         panic!(
-            "requirements.txt hash mismatch. Expected {}, got {}. Run ./scripts/update-requirements-hash.sh and re-stage resources.",
-            expected_hash, source_hash
+            "Resources were staged for {} but this build targets {}. {}",
+            get("target"),
+            target,
+            restage
+        );
+    }
+    let uv_stamp = read_kv(&resources.join(".uv-target"))
+        .unwrap_or_else(|| panic!("Missing src-tauri/resources/.uv-target. {}", restage));
+    if !uv_stamp.iter().any(|(k, v)| k == "target" && *v == target) {
+        panic!("The staged uv binary is not for {}. {}", target, restage);
+    }
+    let uv_name = if target.contains("windows") {
+        "uv.exe"
+    } else {
+        "uv"
+    };
+    let uv_bin = resources.join(uv_name);
+    let uv_sha = file_sha256(&uv_bin);
+    if !uv_stamp
+        .iter()
+        .any(|(k, v)| k == "binary_sha256" && *v == uv_sha)
+    {
+        panic!(
+            "{} does not match the verified download. {}",
+            uv_bin.display(),
+            restage
         );
     }
 
-    let staged_hash = file_sha256(&staged_requirements);
-    if staged_hash != source_hash {
+    for (key, file) in [
+        (
+            "uv_lock_sha256",
+            project_root.join("python").join("uv.lock"),
+        ),
+        (
+            "pyproject_sha256",
+            project_root.join("python").join("pyproject.toml"),
+        ),
+    ] {
+        if get(key) != file_sha256(&file) {
+            panic!(
+                "{} changed since resources were staged (or the lock is stale). {}",
+                file.display(),
+                restage
+            );
+        }
+    }
+
+    let variants = get("variants");
+    if variants.split_whitespace().next().is_none() {
+        panic!("No torch variants were staged. {}", restage);
+    }
+    for variant in variants.split_whitespace() {
+        let pylock = resources
+            .join("runtime")
+            .join(format!("pylock.{}.toml", variant));
+        if !pylock.is_file() {
+            panic!("Missing {}. {}", pylock.display(), restage);
+        }
+    }
+
+    let source = project_root.join("python").join("tts_server");
+    let staged = resources.join("tts_server");
+    if dir_sha256(&source) != dir_sha256(&staged) {
         panic!(
-            "Staged requirements.txt hash mismatch. Source {}, staged {}. Re-run resource staging.",
-            source_hash, staged_hash
+            "src-tauri/resources/tts_server differs from python/tts_server (bytecode ignored). {}",
+            restage
         );
     }
+}
+
+fn read_kv(path: &Path) -> Option<Vec<(String, String)>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    Some(
+        text.lines()
+            .filter_map(|line| line.trim().split_once('='))
+            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+            .collect(),
+    )
 }
 
 fn file_sha256(path: &Path) -> String {
-    let bytes = std::fs::read(path)
-        .unwrap_or_else(|e| panic!("Failed to read {}: {}", path.display(), e));
-    // Strip \r so CRLF (Windows) and LF (macOS/Linux) produce the same hash
-    let normalized: Vec<u8> = bytes.into_iter().filter(|&b| b != b'\r').collect();
-    let mut hasher = Sha256::new();
-    hasher.update(&normalized);
-    format!("{:x}", hasher.finalize())
+    let bytes =
+        std::fs::read(path).unwrap_or_else(|e| panic!("Failed to read {}: {}", path.display(), e));
+    format!("{:x}", Sha256::digest(&bytes))
 }
 
-fn parse_expected_hash(path: &Path) -> String {
-    let raw = std::fs::read_to_string(path)
-        .unwrap_or_else(|e| panic!("Failed to read {}: {}", path.display(), e));
-    let hash = raw
-        .split_whitespace()
-        .find(|token| token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()))
-        .unwrap_or_else(|| {
-            panic!(
-                "Invalid hash format in {} (expected SHA-256 hex digest)",
-                path.display()
-            )
-        });
-    hash.to_ascii_lowercase()
+/// Hash of a source tree: sorted relative paths and contents, ignoring
+/// `__pycache__` and compiled bytecode.
+fn dir_sha256(root: &Path) -> String {
+    fn collect(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+        let entries = std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("Failed to read {}: {}", dir.display(), e));
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "__pycache__" || name.ends_with(".pyc") || name.ends_with(".pyo") {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                collect(root, &path, out);
+            } else if path.is_file() {
+                out.push(path.strip_prefix(root).unwrap().to_path_buf());
+            }
+        }
+    }
+    let mut files = Vec::new();
+    collect(root, root, &mut files);
+    let key = |p: &PathBuf| p.to_string_lossy().replace('\\', "/");
+    files.sort_by_key(key);
+    let mut hasher = Sha256::new();
+    for rel in files {
+        hasher.update(key(&rel).as_bytes());
+        hasher.update([0]);
+        hasher.update(std::fs::read(root.join(&rel)).unwrap());
+        hasher.update([0xff]);
+    }
+    format!("{:x}", hasher.finalize())
 }
