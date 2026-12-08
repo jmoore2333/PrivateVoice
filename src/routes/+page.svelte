@@ -11,6 +11,8 @@
   import { libraryStore } from "$lib/stores/libraryStore.svelte";
   import { batchStore, buildBatchItems } from "$lib/stores/batchStore.svelte";
   import { ttsClient, resolveTtsPort, PRESET_SPEAKERS, type BatchRequest, type Speaker, type SystemInfo } from "$lib/api/ttsClient";
+  import { SidecarVerification } from "$lib/api/sidecarVerification";
+  import { isTauri } from "$lib/utils/tauri";
 
   // Layout components
   import Header from "$lib/components/layout/Header.svelte";
@@ -53,6 +55,13 @@
   let unlistenStartup: (() => void) | null = null;
   let unlistenLog: (() => void) | null = null;
   let unlistenExit: (() => void) | null = null;
+  /**
+   * Inside Tauri: whether the shell has verified that the listener on the port
+   * is our own sidecar. Until it has, /health answering is not "ready" and the
+   * access token is not sent. Null outside Tauri (browser dev), where the old
+   * behaviour stays.
+   */
+  let sidecarVerification: SidecarVerification | null = null;
   /**
    * True once the engine has answered for the first time. From then on the
    * main window stays up: a later crash shows a banner, not the loading screen.
@@ -336,6 +345,11 @@
       unlistenStartup = unlisten;
     });
 
+    if (isTauri()) {
+      sidecarVerification = new SidecarVerification((cmd) => invoke(cmd), listen);
+      void sidecarVerification.subscribe();
+    }
+
     listen<{ code: number | null; during_startup: boolean }>("sidecar-exited", (event) => {
       handleEngineExited(event.payload);
     }).then((unlisten) => {
@@ -356,6 +370,7 @@
     if (unlistenStartup) unlistenStartup();
     if (unlistenLog) unlistenLog();
     if (unlistenExit) unlistenExit();
+    sidecarVerification?.dispose();
     if (elapsedInterval) clearInterval(elapsedInterval);
   });
 
@@ -365,6 +380,8 @@
       if (!startupDone) {
         appStore.resetStartup("Starting Python environment...");
       }
+      // A new sidecar is about to start: not verified until the shell says so.
+      sidecarVerification?.reset();
       const accessToken = await invoke<string>("get_tts_access_token");
       ttsClient.setAccessToken(accessToken);
       await invoke("start_tts_server");
@@ -399,6 +416,9 @@
       if (healthPollInFlight) return;
       healthPollInFlight = true;
       try {
+        // Inside Tauri nothing on the port is trusted until the shell has
+        // verified it is our own child. check() subscribes first, then asks.
+        if (sidecarVerification && !(await sidecarVerification.check())) return;
         if (!startupDone && startupStatusAvailable) {
           await showServerStartupPhase();
         }
@@ -449,6 +469,7 @@
     const code = typeof payload?.code === "number" ? payload.code : null;
     console.error(`[engine] stopped unexpectedly (exit code ${code ?? "none"})`);
     stopHealthPoll();
+    sidecarVerification?.reset();
     ttsStore.markServerDisconnected();
     if (!startupDone) {
       // Still on the loading screen: report it there, with its Retry button.

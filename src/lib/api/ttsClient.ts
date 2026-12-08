@@ -304,6 +304,14 @@ class TTSClient {
   private port: number = DEFAULT_TTS_PORT;
   private authToken: string | null = null;
   /**
+   * Whether the process on the port is known to be our own sidecar. Inside
+   * Tauri this is false until the shell has verified the listener (the
+   * `sidecar-ready` event or `is_tts_server_verified`); until then the access
+   * token is never sent, so a squatter on the port cannot capture it. Outside
+   * Tauri there is nothing to verify against and it stays true.
+   */
+  private serverVerified = true;
+  /**
    * One controller per kind of request. A single generation started while a
    * batch runs (Cmd+Enter with leftover text) used to replace the batch's
    * controller, so Cancel and the stall watchdog aborted the wrong request.
@@ -332,8 +340,17 @@ class TTSClient {
     this.authToken = trimmed ? trimmed : null;
   }
 
+  /** See serverVerified. Set false before starting the sidecar, true once verified. */
+  setServerVerified(verified: boolean): void {
+    this.serverVerified = verified;
+  }
+
+  get isServerVerified(): boolean {
+    return this.serverVerified;
+  }
+
   private async request(path: string, init: RequestInit = {}): Promise<Response> {
-    if (!this.authToken) {
+    if (!this.authToken || !this.serverVerified) {
       if (Object.keys(init).length === 0) {
         return fetch(`${this.baseUrl}${path}`);
       }

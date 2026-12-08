@@ -43,6 +43,7 @@ afterEach(() => {
   ttsClient.abortGeneration();
   ttsClient.abortBatch();
   ttsClient.setAccessToken(null);
+  ttsClient.setServerVerified(true);
   ttsClient.setPort(8765);
   vi.restoreAllMocks();
 });
@@ -57,6 +58,25 @@ describe('request authentication', () => {
     const options = fetchMock.mock.calls[0][1];
     expect(options?.headers).toBeInstanceOf(Headers);
     expect((options?.headers as Headers).get('X-API-Key')).toBe('token-123');
+  });
+
+  it('never sends X-API-Key before the sidecar is verified (KNOWN-READY)', async () => {
+    ttsClient.setAccessToken('token-123');
+    ttsClient.setServerVerified(false);
+    fetchMock.mockImplementation(async () => jsonResponse({ status: 'ok', version: '1.0.0' }));
+
+    await ttsClient.health();
+    await ttsClient.getModelStatus().catch(() => undefined);
+
+    for (const call of fetchMock.mock.calls) {
+      const headers = new Headers(call[1]?.headers);
+      expect(headers.get('X-API-Key')).toBeNull();
+    }
+
+    ttsClient.setServerVerified(true);
+    await ttsClient.health();
+    const last = fetchMock.mock.calls[fetchMock.mock.calls.length - 1];
+    expect(new Headers(last[1]?.headers).get('X-API-Key')).toBe('token-123');
   });
 });
 

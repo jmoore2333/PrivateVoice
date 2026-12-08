@@ -79,6 +79,15 @@ export interface MockOptions {
   failFs?: boolean;
   /** Path the mocked save dialog returns; null means the user cancelled. */
   savePath?: string | null;
+  /**
+   * Whether the shell verifies the sidecar's listener. Default true: on
+   * start_tts_server the mock emits `sidecar-ready` ({ port: 8765 }) and
+   * is_tts_server_verified answers true. With false neither happens; a test
+   * can verify later by emitting `sidecar-ready` itself.
+   */
+  sidecarVerified?: boolean;
+  /** Token get_tts_access_token returns. Default: none (no X-API-Key is sent). */
+  accessToken?: string;
 }
 
 /** Read a file from the mocked file system as text, or null if it is missing. */
@@ -187,10 +196,13 @@ export async function setupMocks(
     let nextCallbackId = 1;
     (window as any).__TAURI_INVOKE_LOG__ = [];
     (window as any).__emitTauriEvent = (event: string, payload: unknown) => {
+      // Like the shell: once sidecar-ready is emitted, the command agrees.
+      if (event === 'sidecar-ready') (window as any).__sidecarVerified = true;
       for (const id of listeners[event] ?? []) {
         callbacks.get(id)?.({ event, id, payload });
       }
     };
+    (window as any).__sidecarVerified = false;
     (window as any).__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
     (window as any).__TAURI_INTERNALS__ = {
       invoke: async (cmd: string, args?: any, options?: any) => {
@@ -215,6 +227,16 @@ export async function setupMocks(
         }
         if (cmd === 'plugin:event|unlisten') return;
         if (cmd === 'get_tts_port') return 8765;
+        if (cmd === 'start_tts_server') {
+          (window as any).__sidecarVerified = false;
+          if (init.sidecarVerified) {
+            // The shell verifies the listener shortly after spawning it.
+            setTimeout(() => (window as any).__emitTauriEvent('sidecar-ready', { port: 8765 }), 50);
+          }
+          return 'Server started';
+        }
+        if (cmd === 'get_tts_access_token') return init.accessToken ?? null;
+        if (cmd === 'is_tts_server_verified') return (window as any).__sidecarVerified === true;
         if (cmd === 'get_sidecar_logs') {
           return [
             { level: 'INFO', message: '[10:00:00] INFO - Uvicorn running on http://127.0.0.1:8765', timestamp: '10:00:00' },
@@ -250,7 +272,13 @@ export async function setupMocks(
         return id;
       },
     };
-  }, { files: options.files ?? {}, failFs: options.failFs ?? false, savePath: options.savePath });
+  }, {
+    files: options.files ?? {},
+    failFs: options.failFs ?? false,
+    savePath: options.savePath,
+    sidecarVerified: options.sidecarVerified ?? true,
+    accessToken: options.accessToken,
+  });
 
   const downloadPayloads = options.downloadProgress ?? [
     { status: 'idle', file_name: '', bytes_downloaded: 0, bytes_total: 0, speed_mbps: 0, eta: 0 },
