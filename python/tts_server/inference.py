@@ -82,6 +82,10 @@ MP3_HIGH_BITRATE_SAMPLE_RATE = 48000
 MAX_TAKE_WEIGHT = 320
 TAKE_GAP_SECONDS = 0.12
 _HEAVY_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7a3\uf900-\ufaff]")
+# Scripts written without spaces between words or sentences: kana, CJK
+# ideographs, CJK punctuation and fullwidth forms. Hangul is not here: Korean
+# puts spaces between words and sentences, so its pieces are joined with one.
+_UNSPACED_CHAR_RE = re.compile(r"[\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uff60]")
 _TAKE_SENTENCE_RE = re.compile(r"(?<=[.!?…;])\s+|(?<=[。！？；])|\n+")
 _TAKE_CLAUSE_RE = re.compile(r"(?<=[,，、:：])\s*")
 
@@ -109,6 +113,19 @@ def _split_oversized_sentence(sentence: str, max_weight: int) -> list[str]:
     return [sentence]
 
 
+def _take_joiner(current: str, piece: str) -> str:
+    """Separator for re-joining split pieces into a take.
+
+    The splitter consumes the whitespace it splits on, so put one space back
+    unless both sides of the seam are in an unspaced script (Chinese/Japanese).
+    """
+    if not current:
+        return ""
+    if _UNSPACED_CHAR_RE.match(current[-1]) and _UNSPACED_CHAR_RE.match(piece[:1]):
+        return ""
+    return " "
+
+
 def split_for_synthesis(text: str, max_weight: int = MAX_TAKE_WEIGHT) -> list[str]:
     """Split text into takes of whole sentences, each at most ``max_weight``."""
     text = text.strip()
@@ -121,7 +138,7 @@ def split_for_synthesis(text: str, max_weight: int = MAX_TAKE_WEIGHT) -> list[st
     takes: list[str] = []
     current = ""
     for piece in pieces:
-        joiner = "" if not current or _HEAVY_CHAR_RE.match(piece[:1]) else " "
+        joiner = _take_joiner(current, piece)
         candidate = current + joiner + piece if current else piece
         if current and _take_weight(candidate) > max_weight:
             takes.append(current)
