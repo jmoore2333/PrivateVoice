@@ -64,7 +64,7 @@ test.describe('Who loads a model', () => {
     await page.waitForTimeout(2000);
     expect(loads).toHaveLength(0);
 
-    await page.getByRole('button', { name: /1\.7B\s+~3\.4 GB/ }).click();
+    await page.getByRole('button', { name: /1\.7B\s+~4\.5 GB/ }).click();
     await page.getByRole('button', { name: 'Get Started' }).click();
 
     await expect.poll(() => loads.length).toBe(1);

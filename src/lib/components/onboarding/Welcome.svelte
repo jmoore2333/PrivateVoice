@@ -14,20 +14,20 @@
     {
       id: '0.6b',
       name: '0.6B',
-      size: '~1.2 GB',
+      size: '~2.5 GB',
       description: 'Fast generation, great for getting started',
       recommended: true
     },
     {
       id: '1.7b',
       name: '1.7B',
-      size: '~3.4 GB',
+      size: '~4.5 GB',
       description: 'Higher quality, slower generation'
     },
     {
       id: '1.7b-design',
       name: '1.7B Design',
-      size: '~3.4 GB',
+      size: '~4.5 GB',
       description: 'Required for Voice Design mode'
     },
   ];
@@ -131,8 +131,8 @@
       </button>
       <p class="text-xs text-[var(--color-text-muted)] text-center mt-3">
         The first launch installs the Python runtime in the background. No AI model downloads
-        until you click Get Started; the model then downloads once from Hugging Face, at a pinned version, when the speech engine is ready; progress shows at
-        the top of the window. PrivateVoice sends no telemetry.
+        until you click Get Started; the model then downloads once from Hugging Face, at a
+        pinned version, when the speech engine is ready; progress shows at the top of the window. PrivateVoice sends no telemetry.
       </p>
     </div>
   </div>

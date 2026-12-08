@@ -83,6 +83,11 @@ run_case lf ""
 run_case crlf "$WORK/crlf-bin:"
 
 # Without the fix, the CRLF case must fail: prove the shim reproduces the bug.
+# Skipped under Git Bash: there cygpath -u drops the trailing CR itself, so the
+# unfixed script happens to work and the "native" case below covers Windows.
+if command -v cygpath >/dev/null 2>&1; then
+    echo "skip - CRLF reproduction (cygpath strips CR on Windows)"
+else
 sed -e "s/ | tr -d '\\\\r')\$/)/" -e "/f=\"\${f%\$'\\\\r'}\"/d" "$COLLECT" > "$WORK/unfixed.sh"
 if grep -q "tr -d" "$WORK/unfixed.sh"; then
     fail "could not build the unfixed variant of the script"
@@ -94,15 +99,17 @@ else
         pass "the CRLF shim reproduces the original 'cannot stat' failure without the fix"
     fi
 fi
+fi
 
 # Windows/Linux pass an empty app arch (no .app in their bundles).
 make_tree "$WORK/tree-noarch"
 rm -rf "$WORK/tree-noarch/macos"
-noarch_json="$(printf '%s' "$paths_json" | "$REAL_JQ" -c 'map(select(contains("/macos/") | not))')"
-if PATH="$WORK/crlf-bin:$PATH" bash "$COLLECT" "$noarch_json" "" "$WORK/out-noarch" >/dev/null 2>&1 \
+noarch_json="$(printf '%s' "$paths_json" | "$REAL_JQ" -c 'map(select(endswith(".app") | not))')"
+if PATH="$WORK/crlf-bin:$PATH" bash "$COLLECT" "$noarch_json" "" "$WORK/out-noarch" >"$WORK/noarch.log" 2>&1 \
     && [ "$(listing "$WORK/out-noarch")" = "$(printf '%s\n' PrivateVoice_1.0.5_x64-setup.exe PrivateVoice_1.0.5_x64_en-US.msi | LC_ALL=C sort)" ]; then
     pass "empty app arch works when there is no .app bundle"
 else
+    cat "$WORK/noarch.log" >&2
     fail "empty app arch works when there is no .app bundle"
 fi
 

@@ -1038,7 +1038,9 @@ mod tests {
         if let Some(pids) = listener_pids(port) {
             assert!(pids.contains(&std::process::id()), "pids {:?}", pids);
             assert_eq!(listener_is_ours(port, std::process::id()), Some(true));
-            assert_eq!(listener_is_ours(port, 1), Some(false));
+            // Not PID 1: on Linux every process descends from init, so use a
+            // PID that cannot be an ancestor of this test.
+            assert_eq!(listener_is_ours(port, u32::MAX), Some(false));
         }
         drop(l);
     }

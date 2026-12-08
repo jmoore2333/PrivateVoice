@@ -64,7 +64,7 @@
       <ProgressBar value={percent} />
     {:else}
       <p class="text-xs text-[var(--color-text-muted)]">
-        A model is downloaded once, the first time it is loaded (about 1.2 to 3.4 GB). Later loads read it from disk.
+        A model is downloaded once, the first time it is loaded (about 2.5 GB for 0.6B, 4.5 GB for 1.7B). Later loads read it from disk.
       </p>
     {/if}
   </div>

@@ -182,7 +182,7 @@ jobs:
       # at route-definition time, so the job would die during collection.
       # Verified in a clean venv: this exact list runs all 100 tests green.
       - name: Install test dependencies
-        run: python -m pip install pytest fastapi httpx pydantic python-multipart
+        run: python -m pip install pytest fastapi httpx pydantic python-multipart uvicorn
 
       - name: Run backend tests
         run: python -m pytest tests/ -q
