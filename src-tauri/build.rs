@@ -8,6 +8,7 @@ fn main() {
         "../python/pyproject.toml",
         "../python/tts_server",
         "../scripts/uv-version.txt",
+        "../scripts/uv-checksums.txt",
         "resources/.stage-info",
         "resources/.uv-target",
         "resources/tts_server",
@@ -67,6 +68,44 @@ fn verify_staged_resources() {
         .unwrap_or_else(|| panic!("Missing src-tauri/resources/.uv-target. {}", restage));
     if !uv_stamp.iter().any(|(k, v)| k == "target" && *v == target) {
         panic!("The staged uv binary is not for {}. {}", target, restage);
+    }
+    // The pin compiled into the app (setup.rs include_str!s uv-version.txt)
+    // must be the uv that is bundled, or the marker and Settings report a
+    // version the bundle does not contain.
+    let uv_version_file = project_root.join("scripts").join("uv-version.txt");
+    let uv_version = std::fs::read_to_string(&uv_version_file)
+        .unwrap_or_else(|e| panic!("Failed to read {}: {}", uv_version_file.display(), e))
+        .trim()
+        .to_string();
+    if !uv_stamp
+        .iter()
+        .any(|(k, v)| k == "version" && *v == uv_version)
+    {
+        panic!(
+            "The staged uv is not version {} (scripts/uv-version.txt). {}",
+            uv_version, restage
+        );
+    }
+    let checksums_file = project_root.join("scripts").join("uv-checksums.txt");
+    let checksums = std::fs::read_to_string(&checksums_file)
+        .unwrap_or_else(|e| panic!("Failed to read {}: {}", checksums_file.display(), e));
+    let archive = uv_archive_name(&target);
+    let expected_archive_sha = archive_checksum(&checksums, &archive).unwrap_or_else(|| {
+        panic!(
+            "{} has no SHA-256 for {}.",
+            checksums_file.display(),
+            archive
+        )
+    });
+    if !uv_stamp
+        .iter()
+        .any(|(k, v)| k == "archive_sha256" && v.eq_ignore_ascii_case(&expected_archive_sha))
+    {
+        panic!(
+            "The staged uv was not downloaded from the archive listed in scripts/uv-checksums.txt \
+             for {}. {}",
+            archive, restage
+        );
     }
     let uv_name = if target.contains("windows") {
         "uv.exe"
@@ -157,6 +196,32 @@ fn tree_differences(
         out.push(format!("and {} more", more));
     }
     out
+}
+
+/// The official uv release archive for `target`, as scripts/download-uv.sh
+/// names it.
+fn uv_archive_name(target: &str) -> String {
+    if target.contains("windows") {
+        format!("uv-{}.zip", target)
+    } else {
+        format!("uv-{}.tar.gz", target)
+    }
+}
+
+/// The SHA-256 listed for `archive` in uv-checksums.txt (`<sha>  <file>`, or
+/// `<sha> *<file>`; `#` lines are comments), lower-cased.
+fn archive_checksum(checksums: &str, archive: &str) -> Option<String> {
+    checksums
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .find_map(|l| {
+            let mut cols = l.split_whitespace();
+            let sha = cols.next()?;
+            let file = cols.next()?;
+            (file == archive || file.strip_prefix('*') == Some(archive))
+                .then(|| sha.to_ascii_lowercase())
+        })
 }
 
 fn read_kv(path: &Path) -> Option<Vec<(String, String)>> {
