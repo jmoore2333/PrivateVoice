@@ -252,6 +252,43 @@ async def test_different_load_while_loading_gets_409(slow_model):
     assert slow_model.loads == ["1.7b"]
 
 
+@pytest.mark.parametrize("path,body", [
+    ("/generate/custom-voice", _custom()),
+    ("/generate/batch", _batch(2)),
+])
+@pytest.mark.anyio
+async def test_generation_during_a_model_switch_gets_409_not_model_not_loaded(slow_model, path, body):
+    # TTSModel.load unloads the old model before from_pretrained, so for
+    # most of a switch is_loaded is False while the load holds the gate.
+    slow_model.duration = 0.5
+    slow_model.is_loaded = False
+    async with _client() as client:
+        load = asyncio.create_task(client.post("/load-model", json={"model_id": "1.7b"}))
+        await asyncio.sleep(0.1)
+        resp = await client.post(path, json=body)
+        assert resp.status_code == 409, resp.text
+        assert "model is loading" in resp.json()["detail"]
+        assert (await load).status_code == 200
+        # Once loaded, the same request goes through.
+        assert (await client.post(path, json=body)).status_code == 200
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/generate/custom-voice", _custom()),
+    ("/generate/batch", _batch(2)),
+])
+@pytest.mark.anyio
+async def test_generation_with_no_model_and_nothing_loading_gets_400(slow_model, path, body):
+    slow_model.is_loaded = False
+    async with _client() as client:
+        resp = await client.post(path, json=body)
+        assert resp.status_code == 400
+        assert resp.json()["detail"] == "Model not loaded"
+        # The gate was released: a load can start right away.
+        assert (await client.post("/load-model", json={"model_id": "0.6b"})).status_code == 200
+    assert slow_model.calls == 0
+
+
 @pytest.mark.anyio
 async def test_transcription_while_generating_gets_409(slow_model):
     from unittest.mock import MagicMock, PropertyMock
