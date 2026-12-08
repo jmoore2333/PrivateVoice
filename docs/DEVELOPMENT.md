@@ -11,6 +11,7 @@ Complete guide for testing, running, and releasing PrivateVoice (formerly Qwen3-
 - [Building for Release](#building-for-release)
 - [Release Checklist](#release-checklist)
 - [Troubleshooting](#troubleshooting)
+- [Dependency updates](#dependency-updates)
 
 ---
 
@@ -300,6 +301,7 @@ To start the first-run setup again, delete `~/Library/Application Support/com.pr
 
 ### Pre-Release Verification
 
+- [ ] Dependency check done (see [Dependency updates](#dependency-updates)): advisories reviewed, wanted updates merged
 - [ ] All tests pass: `pnpm test:all`
 - [ ] Type checking passes: `pnpm check`
 - [ ] Rust tests pass: `cargo test --manifest-path src-tauri/Cargo.toml`
@@ -416,11 +418,47 @@ If you experience crashes, try the smaller 0.6B model.
 
 ---
 
+## Dependency updates
+
+There is no Dependabot: updates are checked by hand, every couple of months and before each release. Security fixes
+come first; feature upgrades only when they are wanted. Make each kind of update on its own branch and let CI run.
+
+**See what is out of date**
+
+```bash
+pnpm outdated                                   # npm (frontend, tooling)
+pnpm audit --prod                               # npm advisories
+cargo update --dry-run --manifest-path src-tauri/Cargo.toml   # Rust, within Cargo.toml ranges
+cargo install cargo-audit && cargo audit --file src-tauri/Cargo.lock   # Rust advisories (RustSec)
+cd python && uv tree --outdated --depth 1       # Python direct dependencies
+cd python && uv export --frozen --no-hashes -o /tmp/pv-req.txt && uvx pip-audit --no-deps --disable-pip -r /tmp/pv-req.txt   # Python advisories
+```
+
+GitHub Actions are pinned to commit SHAs in `.github/workflows/*.yml`, with the version in a comment. To update one,
+look up the new release's commit and replace both. Also check [GitHub's advisory database](https://github.com/advisories)
+for anything affecting `tauri`, `torch`, `transformers` or `onnxruntime`.
+
+**Rules that still apply**
+
+- Tauri stays on the 2.11 line (`~` pins): move the crates, `@tauri-apps/*`, `webview2-com` and `webkit2gtk` together,
+  deliberately, never as part of a routine update.
+- `onnxruntime` stays pinned at 1.28.0 (later builds ship Microsoft's telemetry collector).
+- Python: edit `python/pyproject.toml`, run `uv lock` with uv 0.13.12, commit `uv.lock`, then run
+  `./scripts/check-runtime-locks.sh` so every GPU variant still resolves.
+- Model pins (`python/tts_server/model_registry.py`) are commits plus SHA-256s: change them only on purpose.
+- Known audit findings (checked 2026-12-08): `pip-audit` reports 9 advisories for `transformers` 4.57.3, which
+  `qwen-tts` 0.1.1 hard-pins. All need an attacker-supplied model, config or checkpoint, or the Trainer /
+  `save_pretrained` / `load_custom_generate` paths. PrivateVoice loads only SHA-256-pinned model files and refuses
+  remote-code configs, so none is reachable today. Upgrade `transformers` as soon as a `qwen-tts` release allows it,
+  and re-check if the app ever loads user-chosen models.
+
+---
+
 ## Continuous Integration
 
 `.github/workflows/ci.yml` runs on pushes and pull requests to `main` (actions pinned to commit SHAs, read-only token):
 
-1. **lint-and-typecheck**: `pnpm check`, plus `scripts/check-dependabot-pins.sh`
+1. **lint-and-typecheck**: `pnpm check`
 2. **unit-tests**: `pnpm test:coverage` (coverage uploaded as an artifact)
 3. **rust-tests** (Linux, Windows, macOS): stage resources, `scripts/test-collect-installers.sh`, `cargo test`, `cargo check --locked --all-targets` (and the `mcp-bridge` feature on macOS)
 4. **python-tests** (Linux): backend pytest
