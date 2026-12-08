@@ -45,6 +45,11 @@ jobs:
       - name: Run lint and type check
         run: pnpm check
 
+      # The `~` pins in src-tauri/Cargo.toml hold the tauri 2.11 line; each needs
+      # a Dependabot ignore entry or the weekly cargo group crosses it.
+      - name: Check Dependabot ignores cover the Cargo.toml pins
+        run: bash scripts/check-dependabot-pins.sh
+
   unit-tests:
     name: Unit Tests
     runs-on: ubuntu-latest

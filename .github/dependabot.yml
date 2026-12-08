@@ -44,11 +44,23 @@ updates:
       # tauri 2.12+ pulls a different webview2-com and webkit2gtk major than the
       # ones lib.rs links directly. Move the tauri crates, the plugins and the
       # @tauri-apps npm packages together, by hand, as one change.
+      # Keep this list in step with the `~` pins in src-tauri/Cargo.toml: that
+      # includes tauri-runtime, tauri-runtime-wry and tauri-utils (listed only
+      # to hold tauri's runtime on the 2.11 line) and sysinfo (0.38+ moves off
+      # the windows 0.61 crate). Patch updates still arrive within each `~`.
       - dependency-name: "tauri"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
       - dependency-name: "tauri-build"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
       - dependency-name: "tauri-plugin-*"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "tauri-runtime"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "tauri-runtime-wry"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "tauri-utils"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "sysinfo"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
       - dependency-name: "webview2-com"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
