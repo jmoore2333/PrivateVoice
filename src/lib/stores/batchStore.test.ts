@@ -377,3 +377,39 @@ describe('batch ZIP export', () => {
     expect(filename).toMatch(/^PrivateVoice_Batch_\d{4}-\d{2}-\d{2}_\d{6}\.zip$/);
   });
 });
+
+describe('batchStore re-entrancy (FE-2)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.resetModules();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('ignores a second start while a batch runs, keeping its poll and lock', async () => {
+    vi.useFakeTimers();
+    const batchStore = await queueOneFile();
+    const ttsClient = await wireAbortableBatch();
+    vi.mocked(ttsClient.getBatchProgress).mockResolvedValue(idleProgress());
+
+    const first = batchStore.startBatch(REQUEST);
+    const second = batchStore.startBatch(REQUEST);
+    await second;
+
+    expect(ttsClient.generateBatch).toHaveBeenCalledTimes(1);
+    expect(batchStore.state.isProcessing).toBe(true);
+
+    // The first batch's progress poll is still running.
+    vi.mocked(ttsClient.getBatchProgress).mockClear();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(ttsClient.getBatchProgress).toHaveBeenCalled();
+
+    // And Cancel still reaches it.
+    ttsClient.abortBatch();
+    await first;
+    expect(batchStore.state.isProcessing).toBe(false);
+    expect(batchStore.state.progress.status).toBe('cancelled');
+  });
+});

@@ -904,7 +904,24 @@
     return btoa(binary);
   }
 
+  /**
+   * Set from the first click until startBatch has taken over (it sets
+   * isProcessing), so a double-click during the reference-audio encoding
+   * cannot start a second batch.
+   */
+  let batchStarting = $state(false);
+
   async function handleStartBatch() {
+    if (batchStarting || batchState.isProcessing) return;
+    batchStarting = true;
+    try {
+      await prepareAndStartBatch();
+    } finally {
+      batchStarting = false;
+    }
+  }
+
+  async function prepareAndStartBatch() {
     batchStore.setError(null);
 
     if (!modelSupportsMode(ttsState.modelId, ttsState.mode)) {
@@ -1276,6 +1293,7 @@
           <BatchPanel
             files={batchState.files}
             isProcessing={batchState.isProcessing}
+            starting={batchStarting}
             progress={batchState.progress}
             resultsCount={batchState.results.length}
             error={batchState.error}
