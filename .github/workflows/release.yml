@@ -91,8 +91,11 @@ jobs:
             exit 1
           fi
 
-      # CLAUDE.md: the version lives in four files. A tag that disagrees with any
-      # of them would ship installers whose version does not match the tag.
+      # CLAUDE.md: the version lives in four files, plus src-tauri/Cargo.lock,
+      # which records the privatevoice package's own version and must be
+      # refreshed with the bump (`cargo update -p privatevoice --offline`) or
+      # every `cargo --locked` build fails. A tag that disagrees with any of them
+      # would ship installers whose version does not match the tag.
       - name: Check the tag matches the app version
         env:
           TAG: ${{ steps.check.outputs.tag }}
@@ -103,10 +106,11 @@ jobs:
           tauri="$(jq -r .version src-tauri/tauri.conf.json)"
           cargo="$(sed -n 's/^version = "\(.*\)"$/\1/p' src-tauri/Cargo.toml | head -n 1)"
           py="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' python/tts_server/__init__.py | head -n 1)"
-          echo "tag=$want package.json=$pkg tauri.conf.json=$tauri Cargo.toml=$cargo __init__.py=$py"
-          for have in "$pkg" "$tauri" "$cargo" "$py"; do
+          lock="$(awk '$0 == "name = \"privatevoice\"" { getline; if (sub(/^version = "/, "") && sub(/"$/, "")) print; exit }' src-tauri/Cargo.lock)"
+          echo "tag=$want package.json=$pkg tauri.conf.json=$tauri Cargo.toml=$cargo __init__.py=$py Cargo.lock=$lock"
+          for have in "$pkg" "$tauri" "$cargo" "$py" "$lock"; do
             if [ "$have" != "$want" ]; then
-              echo "::error::Version mismatch: the tag is $want but the app files say $pkg / $tauri / $cargo / $py"
+              echo "::error::Version mismatch: the tag is $want but the app files say $pkg / $tauri / $cargo / $py / Cargo.lock $lock. After a version bump, refresh the lock with: cargo update -p privatevoice --offline --manifest-path src-tauri/Cargo.toml"
               exit 1
             fi
           done
