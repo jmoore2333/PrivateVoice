@@ -12,7 +12,7 @@ compile_error!(
 use rand::{distributions::Alphanumeric, Rng};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -328,17 +328,41 @@ fn take_child(app: &tauri::AppHandle) -> Option<(Child, Option<ChildStdin>)> {
     guard.child.take().map(|c| (c, stdin))
 }
 
-/// Directories whose programs belong to us: the app data dir (managed Python,
+/// Our data directories, where the managed Python, the venv and the sidecar
+/// run from: the app data dir, the local app data dir and the runtime dir
+/// itself.
+///
+/// On Windows new installs keep the runtime under `%LOCALAPPDATA%` and older
+/// ones under `%APPDATA%` (see `env_manager::paths::python_env_dir`). Both are
+/// always listed, so an orphan from either location is recognised even if the
+/// runtime has since moved. On macOS and Linux the two coincide.
+fn our_data_dirs(app: &tauri::AppHandle) -> Vec<String> {
+    program_dirs(app, false)
+}
+
+/// Directories whose programs belong to us: our data dirs (managed Python,
 /// venv, sidecar) and the bundled resources (uv).
 fn owned_program_dirs(app: &tauri::AppHandle) -> Vec<String> {
-    let mut dirs = Vec::new();
+    program_dirs(app, true)
+}
+
+fn program_dirs(app: &tauri::AppHandle, include_resources: bool) -> Vec<String> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
     if let Ok(d) = app.path().app_data_dir() {
-        dirs.extend(sidecar_proc::dir_variants(&d));
+        dirs.push(d);
     }
-    if let Ok(d) = app.path().resource_dir() {
-        dirs.extend(sidecar_proc::dir_variants(&d));
+    if let Ok(d) = app.path().app_local_data_dir() {
+        dirs.push(d);
     }
-    dirs
+    if let Ok(d) = env_manager::paths::python_env_dir(app) {
+        dirs.push(d);
+    }
+    if include_resources {
+        if let Ok(d) = app.path().resource_dir() {
+            dirs.push(d);
+        }
+    }
+    sidecar_proc::dirs_variants(dirs.iter().map(PathBuf::as_path))
 }
 
 /// Kill a detached child and reap it, waiting at most ~2 s.
@@ -389,11 +413,9 @@ fn shutdown_sidecar(app: &tauri::AppHandle) {
 /// including another running PrivateVoice, is skipped for the next one in
 /// 8766..=8770.
 fn select_port(app: &tauri::AppHandle) -> Result<u16, String> {
-    let app_data_dirs = app
-        .path()
-        .app_data_dir()
-        .map(|d| sidecar_proc::dir_variants(&d))
-        .unwrap_or_default();
+    // Not the resource dir: a sidecar never runs from there, and listing it
+    // would only widen what reclaim may kill.
+    let app_data_dirs = our_data_dirs(app);
     let exe_stem = std::env::current_exe()
         .ok()
         .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
