@@ -324,7 +324,7 @@
       unlistenStartup = unlisten;
     });
 
-    listen<{ code: number | null; during_startup: boolean }>("sidecar-exited", (event) => {
+    listen<{ code: number | null; during_startup: boolean; message?: string }>("sidecar-exited", (event) => {
       handleEngineExited(event.payload);
     }).then((unlisten) => {
       unlistenExit = unlisten;
@@ -409,6 +409,9 @@
   async function showServerStartupPhase() {
     try {
       const status = await ttsClient.getStartupStatus();
+      // The poll may have been stopped while this request was in flight (the
+      // engine exited, or was stopped for safety): do not overwrite that error.
+      if (!healthInterval) return;
       appStore.setStartupPhase(status.phase as StartupPhase, status.message);
       appStore.setStartupProgress(status.progress);
     } catch (e) {
@@ -432,23 +435,30 @@
     }
   }
 
-  /** The engine process exited without being asked to (sidecar-exited). */
-  function handleEngineExited(payload: { code?: number | null; during_startup?: boolean } | null) {
+  /**
+   * The engine process exited without being asked to (sidecar-exited). The
+   * shell also sends this, with a `message`, when it stopped the engine itself
+   * because another program was answering on its port.
+   */
+  function handleEngineExited(
+    payload: { code?: number | null; during_startup?: boolean; message?: string } | null
+  ) {
     const code = typeof payload?.code === "number" ? payload.code : null;
-    console.error(`[engine] stopped unexpectedly (exit code ${code ?? "none"})`);
+    const reason = typeof payload?.message === "string" && payload.message ? payload.message : null;
+    console.error(`[engine] stopped unexpectedly (exit code ${code ?? "none"})${reason ? `: ${reason}` : ""}`);
     stopHealthPoll();
     ttsStore.markServerDisconnected();
     if (!startupDone) {
       // Still on the loading screen: report it there, with its Retry button.
       appStore.setStartupError(
-        `The speech engine stopped unexpectedly${code === null ? "" : ` (exit code ${code})`}.`
+        reason ?? `The speech engine stopped unexpectedly${code === null ? "" : ` (exit code ${code})`}.`
       );
       return;
     }
     // Do not auto-load after a restart; loading a model may be what crashed it.
     hasAutoLoaded = true;
     isRestartingEngine = false;
-    engineRestartError = null;
+    engineRestartError = reason;
     engineStopped = { code };
   }
 

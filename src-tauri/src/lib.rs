@@ -49,6 +49,10 @@ struct SidecarExitedEvent {
     /// True when it exited before its listener was verified (i.e. before the
     /// server ever became reachable).
     during_startup: bool,
+    /// Why the shell stopped the engine itself, when it did (for example a
+    /// listener that is not ours). Absent for a plain crash.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
 }
 
 /// Payload of the `sidecar-ready` event: the sidecar's listener is verified to
@@ -586,10 +590,22 @@ fn spawn_monitor(app: &tauri::AppHandle, generation: u64) {
             SidecarExitedEvent {
                 code: status.code(),
                 during_startup,
+                message: None,
             },
         );
         return;
     });
+}
+
+/// `sidecar-exited` payload for an engine the shell stopped itself because the
+/// port's listener was not ours. It never became reachable, so it counts as
+/// during startup; there is no exit code to report.
+fn safety_stop_event(message: String) -> SidecarExitedEvent {
+    SidecarExitedEvent {
+        code: None,
+        during_startup: true,
+        message: Some(message),
+    }
 }
 
 /// The sidecar says it is listening. Before telling the UI, check that the
@@ -651,10 +667,20 @@ fn on_server_listening(app: &tauri::AppHandle, generation: u64) {
                         None
                     }
                 };
+                let stopped_here = taken.is_some();
                 if let Some((child, stdin)) = taken {
                     stop_child(&app, child, stdin);
                 }
-                emit_startup(&app, "error", msg, 0);
+                emit_startup(&app, "error", msg.clone(), 0);
+                // The monitor sees the generation change and stays silent, and
+                // the UI ignores startup phases once it has started (e.g. on a
+                // Restart). Report the stop as an engine exit so the UI stops
+                // polling and offers Restart in either phase.
+                if stopped_here
+                    && !app.state::<SidecarControl>().shutting_down.load(Ordering::SeqCst)
+                {
+                    let _ = app.emit("sidecar-exited", safety_stop_event(msg));
+                }
                 return;
             }
         }
@@ -1256,10 +1282,38 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_sidecar_env, classify_log_line, sidecar_env, SIDECAR_ENV_REMOVE};
+    use super::{
+        apply_sidecar_env, classify_log_line, safety_stop_event, sidecar_env, SidecarExitedEvent,
+        SIDECAR_ENV_REMOVE,
+    };
     use std::collections::HashMap;
     use std::ffi::OsStr;
     use std::path::Path;
+
+    #[test]
+    fn crash_event_payload_is_unchanged() {
+        // Contract C3: { code, during_startup }, nothing else for a crash.
+        let v = serde_json::to_value(SidecarExitedEvent {
+            code: Some(137),
+            during_startup: false,
+            message: None,
+        })
+        .unwrap();
+        assert_eq!(v, serde_json::json!({ "code": 137, "during_startup": false }));
+    }
+
+    #[test]
+    fn safety_stop_is_reported_as_an_exit_with_its_reason() {
+        let v = serde_json::to_value(safety_stop_event("port 8765 is not ours".into())).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "code": null,
+                "during_startup": true,
+                "message": "port 8765 is not ours"
+            })
+        );
+    }
 
     #[test]
     fn stderr_warnings_are_not_errors() {
