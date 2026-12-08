@@ -1,6 +1,6 @@
 {
   "name": "privatevoice",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "packageManager": "pnpm@11.21.0",
   "description": "PrivateVoice - Local text-to-speech powered by Qwen3-TTS",
   "type": "module",

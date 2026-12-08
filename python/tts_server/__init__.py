@@ -30,4 +30,4 @@ for _name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_TOKEN_PATH"):
 
 del _name, _value
 
-__version__ = "1.0.4"
+__version__ = "1.0.5"
