@@ -462,7 +462,10 @@ fn select_port(app: &tauri::AppHandle) -> Result<u16, String> {
                     "WARNING",
                     format!("Reclaiming port {} from orphaned engine PID {}", port, pid),
                 );
-                sidecar_proc::terminate_process(*pid, Duration::from_secs(2));
+                // The snapshot's start time: if the orphan has exited since
+                // and its PID was reused, the new process is left alone.
+                let start_time = procs.get(pid).map(|i| i.start_time);
+                sidecar_proc::terminate_process(*pid, start_time, Duration::from_secs(2));
             }
             thread::sleep(Duration::from_millis(300));
             if sidecar_proc::port_is_free(port) {

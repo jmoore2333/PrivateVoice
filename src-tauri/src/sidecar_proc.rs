@@ -422,8 +422,14 @@ fn alive_with_start(sys: &mut System, pid: Pid, start_time: u64) -> bool {
 /// Ask `pid` to exit, wait up to `grace`, then kill it. Returns true when the
 /// process is gone afterwards. No-op (true) if the PID is not running.
 ///
+/// `expected_start_time` is the start time recorded when the process was
+/// classified (e.g. as our orphan). If the PID now belongs to a process with a
+/// different start time, the classified process already exited and the PID
+/// was reused by something else: nothing is signalled and this returns true.
+/// `None` skips that check (the caller has no earlier snapshot).
+///
 /// On Windows there is no SIGTERM, so this goes straight to TerminateProcess.
-pub fn terminate_process(pid: u32, grace: Duration) -> bool {
+pub fn terminate_process(pid: u32, expected_start_time: Option<u64>, grace: Duration) -> bool {
     let spid = Pid::from_u32(pid);
     let mut sys = System::new();
     sys.refresh_processes_specifics(
@@ -435,6 +441,9 @@ pub fn terminate_process(pid: u32, grace: Duration) -> bool {
         return true;
     };
     let start_time = proc_.start_time();
+    if expected_start_time.is_some_and(|expected| expected != start_time) {
+        return true;
+    }
 
     if proc_.kill_with(sysinfo::Signal::Term) == Some(true) {
         let deadline = Instant::now() + grace;
@@ -1040,8 +1049,29 @@ mod tests {
             return;
         }
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
-        assert!(terminate_process(child.id(), Duration::from_millis(500)));
+        assert!(terminate_process(child.id(), None, Duration::from_millis(500)));
         let status = child.wait().unwrap();
         assert!(!status.success());
+    }
+
+    #[test]
+    fn terminate_skips_a_process_whose_start_time_changed() {
+        if cfg!(windows) {
+            return;
+        }
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let procs = snapshot_processes();
+        let real_start = procs[&child.id()].start_time;
+        // The classified process "was" one that started at another time: the
+        // PID was reused, so nothing may be signalled.
+        assert!(terminate_process(
+            child.id(),
+            Some(real_start.wrapping_add(1000)),
+            Duration::from_millis(200)
+        ));
+        assert!(child.try_wait().unwrap().is_none(), "unrelated process was killed");
+        // With the right start time it is terminated.
+        assert!(terminate_process(child.id(), Some(real_start), Duration::from_millis(500)));
+        assert!(!child.wait().unwrap().success());
     }
 }
