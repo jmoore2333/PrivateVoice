@@ -130,8 +130,8 @@
         Get Started
       </button>
       <p class="text-xs text-[var(--color-text-muted)] text-center mt-3">
-        Nothing downloads until you click Get Started. The model then downloads once from
-        Hugging Face, at a pinned version, when the speech engine is ready; progress shows at
+        The first launch installs the Python runtime in the background. No AI model downloads
+        until you click Get Started; the model then downloads once from Hugging Face, at a pinned version, when the speech engine is ready; progress shows at
         the top of the window. PrivateVoice sends no telemetry.
       </p>
     </div>

@@ -317,7 +317,7 @@ Memory requirements:
   - 0.6B models: ~8GB RAM
   - 1.7B models: ~12GB RAM
 
-First launch installs a local Python environment and dependencies (~2-5 min). Each model downloads from Hugging Face the first time you use it (1.2-3.4GB each), at a fixed, pinned version.`
+First launch installs a local Python environment and dependencies (~2-5 min). Each model downloads from Hugging Face the first time you use it (about 2.5 GB for 0.6B models, 4.5 GB for 1.7B), at a fixed, pinned version.`
     },
     {
       id: 'privacy',
@@ -350,7 +350,7 @@ Getting the best quality:
       subsections: [
         {
           title: "Model won't load",
-          text: "Check available memory: 0.6B models need ~8GB RAM, 1.7B models need ~12GB. Close other apps to free memory. If the download stalls, check your network — models are 1.2-3.4GB. On first launch, the app installs a local Python environment which can take several minutes."
+          text: "Check available memory: 0.6B models need ~8GB RAM, 1.7B models need ~12GB. Close other apps to free memory. If the download stalls, check your network — models are about 2.5-4.5 GB. On first launch, the app installs a local Python environment which can take several minutes."
         },
         {
           title: "No audio output",
@@ -370,7 +370,7 @@ Getting the best quality:
         },
         {
           title: "Slow first launch",
-          text: "On first run, PrivateVoice installs a local Python environment, creates a virtual environment, and installs dependencies. This one-time setup takes 2-5 minutes depending on your internet connection. Models download separately on first use (1.2-3.4GB each). Subsequent launches start in seconds."
+          text: "On first run, PrivateVoice installs a local Python environment, creates a virtual environment, and installs dependencies. This one-time setup takes 2-5 minutes depending on your internet connection. Models download separately on first use (about 2.5 GB for 0.6B models, 4.5 GB for 1.7B). Subsequent launches start in seconds."
         },
       ]
     },

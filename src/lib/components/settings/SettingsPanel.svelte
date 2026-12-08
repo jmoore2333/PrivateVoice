@@ -657,7 +657,7 @@
                 <div class="pt-3">
                   <StudioSelect
                     value={selectedTranslationModel}
-                    options={translationModelOptions.length > 0 ? translationModelOptions : [{ value: "nllb-600m", label: "NLLB Distilled 600M (est. 1.3 GB)", description: "600M" }]}
+                    options={translationModelOptions.length > 0 ? translationModelOptions : [{ value: "nllb-600m", label: "NLLB Distilled 600M (est. 2.5 GB)", description: "600M" }]}
                     label="Translation Model"
                     disabled={isLoadingTranslation || translationStatus?.loaded === true}
                     onchange={(v) => { selectedTranslationModel = v; }}
