@@ -20,6 +20,15 @@ import zipfile
 if hasattr(signal, 'SIGPIPE'):
     signal.signal(signal.SIGPIPE, signal.SIG_IGN)
 
+from .lifeline import start_parent_lifeline
+
+# When run as the sidecar (python -m tts_server.main), watch for the app's
+# death before the slow torch/qwen imports below, so an app that crashes
+# during startup does not leave an orphan behind. No-op unless
+# TTS_PARENT_LIFELINE=1.
+if __name__ == "__main__":
+    start_parent_lifeline()
+
 import warnings
 # Suppress expected warnings from optional dependencies on Windows:
 # - sox: not needed for core TTS (only used by some audio preprocessing)
@@ -1740,6 +1749,9 @@ async def shutdown():
 def main():
     """Run the server."""
     import uvicorn
+
+    # Exit when the Tauri shell goes away (TTS_PARENT_LIFELINE=1 only).
+    start_parent_lifeline()
 
     port = int(os.environ.get("TTS_SERVER_PORT", "8765"))
     host = resolve_bind_host()
