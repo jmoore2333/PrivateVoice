@@ -3,6 +3,7 @@
 import io
 import logging
 import os
+import re
 import signal
 import sys
 import threading
@@ -70,6 +71,72 @@ MPS_CACHE_CLEAR_INTERVAL = 25
 # are encoded as MPEG-1 at 48 kHz.
 MP3_MPEG2_MAX_BITRATE = 160
 MP3_HIGH_BITRATE_SAMPLE_RATE = 48000
+
+# Long text is synthesised as several takes of whole sentences, joined with a
+# short pause. Measured on 0.6B CustomVoice (MPS, cache trimmed every 25
+# steps): one 629-character take ran 1299 talker steps (104 s of audio), the
+# talker phase plateaued at 10-12.8 GiB and the final waveform decode peaked at
+# 16.05 GiB, more than a 16 GB Mac has. The 2000-character limit allows ~3x
+# that. Takes of at most MAX_TAKE_WEIGHT keep memory roughly constant
+# regardless of text length. CJK characters weigh 3 (about one syllable each).
+MAX_TAKE_WEIGHT = 320
+TAKE_GAP_SECONDS = 0.12
+_HEAVY_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7a3\uf900-\ufaff]")
+_TAKE_SENTENCE_RE = re.compile(r"(?<=[.!?…;])\s+|(?<=[。！？；])|\n+")
+_TAKE_CLAUSE_RE = re.compile(r"(?<=[,，、:：])\s*")
+
+
+def _take_weight(text: str) -> int:
+    heavy = len(_HEAVY_CHAR_RE.findall(text))
+    return len(text) - heavy + 3 * heavy
+
+
+def _split_oversized_sentence(sentence: str, max_weight: int) -> list[str]:
+    if _take_weight(sentence) <= max_weight:
+        return [sentence]
+    clauses = [c for c in _TAKE_CLAUSE_RE.split(sentence) if c.strip()]
+    if len(clauses) > 1:
+        return [p for c in clauses for p in _split_oversized_sentence(c.strip(), max_weight)]
+    words = sentence.split()
+    if len(words) > 1:
+        half = len(words) // 2
+        return (_split_oversized_sentence(" ".join(words[:half]), max_weight)
+                + _split_oversized_sentence(" ".join(words[half:]), max_weight))
+    if len(sentence) > 1:
+        half = len(sentence) // 2
+        return (_split_oversized_sentence(sentence[:half], max_weight)
+                + _split_oversized_sentence(sentence[half:], max_weight))
+    return [sentence]
+
+
+def split_for_synthesis(text: str, max_weight: int = MAX_TAKE_WEIGHT) -> list[str]:
+    """Split text into takes of whole sentences, each at most ``max_weight``."""
+    text = text.strip()
+    if _take_weight(text) <= max_weight:
+        return [text]
+    pieces: list[str] = []
+    for sentence in _TAKE_SENTENCE_RE.split(text):
+        if sentence and sentence.strip():
+            pieces.extend(_split_oversized_sentence(sentence.strip(), max_weight))
+    takes: list[str] = []
+    current = ""
+    for piece in pieces:
+        joiner = "" if not current or _HEAVY_CHAR_RE.match(piece[:1]) else " "
+        candidate = current + joiner + piece if current else piece
+        if current and _take_weight(candidate) > max_weight:
+            takes.append(current)
+            current = piece
+        else:
+            current = candidate
+    if current:
+        takes.append(current)
+    return takes or [text]
+
+
+def _to_float_array(audio) -> np.ndarray:
+    if isinstance(audio, torch.Tensor):
+        audio = audio.detach().cpu().float().numpy()
+    return np.asarray(audio, dtype=np.float32).squeeze()
 
 
 class ModelNotLoadedError(RuntimeError):
@@ -290,6 +357,22 @@ class TTSModel:
         finally:
             self._active_cancel = None
 
+    def _synthesize_takes(self, generate, takes: list[str], cancel_event) -> tuple[np.ndarray, int]:
+        """Run ``generate(text)`` per take and join the audio with short pauses."""
+        pieces: list[np.ndarray] = []
+        sr = 24000
+        for index, take in enumerate(takes):
+            if index:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise OperationCancelled()
+                clear_cache(self.config.device)
+            wavs, sr = generate(take)
+            pieces.append(_to_float_array(wavs[0]))
+            if index < len(takes) - 1:
+                pieces.append(np.zeros(int(sr * TAKE_GAP_SECONDS), dtype=np.float32))
+        logger.info("Synthesised %d takes", len(takes))
+        return np.concatenate(pieces), sr
+
     def unload(self) -> None:
         """Unload the model and free memory."""
         with self._lock:
@@ -352,7 +435,6 @@ class TTSModel:
 
         with self._generation("custom-voice", cancel_event):
             generate_kwargs = {
-                "text": text,
                 "language": language,
                 "speaker": speaker,
                 "instruct": instruction if instruction else None,
@@ -365,12 +447,20 @@ class TTSModel:
             if seed is not None:
                 self._set_seed(seed)
 
-            with torch.no_grad():
-                wavs, sr = self.model.generate_custom_voice(**generate_kwargs)
+            def generate(take: str):
+                with torch.no_grad():
+                    return self.model.generate_custom_voice(text=take, **generate_kwargs)
+
+            takes = split_for_synthesis(text)
+            if len(takes) == 1:
+                wavs, sr = generate(text)
+                audio = wavs[0]
+            else:
+                audio, sr = self._synthesize_takes(generate, takes, cancel_event)
 
             synchronize_device(self.config.device)
         return self.audio_to_format(
-            wavs[0],
+            audio,
             sr,
             output_format,
             mp3_bitrate=mp3_bitrate,
@@ -422,20 +512,40 @@ class TTSModel:
 
             if seed is not None:
                 self._set_seed(seed)
-            with torch.no_grad():
-                wavs, sr = self.model.generate_voice_clone(
-                    text=text,
-                    language=language,
-                    ref_audio=(ref_audio_np, ref_sr),
-                    # qwen_tts ignores the transcript in x-vector mode; passing
-                    # the flag is what actually selects that mode.
-                    ref_text=None if x_vector_only_mode else reference_text,
-                    x_vector_only_mode=bool(x_vector_only_mode),
-                )
+            # qwen_tts ignores the transcript in x-vector mode; passing the
+            # flag is what actually selects that mode.
+            ref_text = None if x_vector_only_mode else reference_text
+            takes = split_for_synthesis(text)
+            if len(takes) == 1:
+                with torch.no_grad():
+                    wavs, sr = self.model.generate_voice_clone(
+                        text=text,
+                        language=language,
+                        ref_audio=(ref_audio_np, ref_sr),
+                        ref_text=ref_text,
+                        x_vector_only_mode=bool(x_vector_only_mode),
+                    )
+                audio = wavs[0]
+            else:
+                # Encode the reference once and reuse it for every take.
+                with torch.no_grad():
+                    prompt = self.model.create_voice_clone_prompt(
+                        ref_audio=(ref_audio_np, ref_sr),
+                        ref_text=ref_text,
+                        x_vector_only_mode=bool(x_vector_only_mode),
+                    )
+
+                def generate(take: str):
+                    with torch.no_grad():
+                        return self.model.generate_voice_clone(
+                            text=take, language=language, voice_clone_prompt=prompt,
+                        )
+
+                audio, sr = self._synthesize_takes(generate, takes, cancel_event)
 
             synchronize_device(self.config.device)
         return self.audio_to_format(
-            wavs[0],
+            audio,
             sr,
             output_format,
             mp3_bitrate=mp3_bitrate,
@@ -461,7 +571,9 @@ class TTSModel:
         """
         Generate speech with a novel voice from natural language description.
 
-        Note: Voice Design requires the 1.7B-VoiceDesign model.
+        Note: Voice Design requires the 1.7B-VoiceDesign model. Unlike the
+        other modes it is always one take: each call designs the voice afresh
+        from the description, so separate takes could change speaker.
 
         Args:
             text: The text to synthesize

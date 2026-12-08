@@ -1129,12 +1129,12 @@ async def generate_custom_voice(request: CustomVoiceRequest, http_request: Reque
     fmt, bitrate = _normalize_output(request.format, request.mp3_bitrate)
     validate_audio_format_options(request.sample_rate, request.bit_depth)
 
-    logger.info(
-        "Generating custom voice: speaker=%s, lang=%s, fmt=%s, chars=%d, instruction_chars=%d",
-        request.speaker, request.language, fmt, len(request.text), len(request.instruction or ""),
-    )
 
     def work(op: Operation):
+        logger.info(
+            "Generating custom voice: speaker=%s, lang=%s, fmt=%s, chars=%d, instruction_chars=%d",
+            request.speaker, request.language, fmt, len(request.text), len(request.instruction or ""),
+        )
         return model.generate_custom_voice(
             text=request.text,
             speaker=request.speaker,
@@ -1181,12 +1181,12 @@ async def generate_voice_clone(
 
     audio_data = await read_upload_limited(reference_audio, "Reference audio")
 
-    logger.info(
-        "Generating voice clone: lang=%s, fmt=%s, chars=%d, reference_bytes=%d, x_vector_only=%s",
-        language, fmt, len(text), len(audio_data), bool(x_vector_only_mode),
-    )
 
     def work(op: Operation):
+        logger.info(
+            "Generating voice clone: lang=%s, fmt=%s, chars=%d, reference_bytes=%d, x_vector_only=%s",
+            language, fmt, len(text), len(audio_data), bool(x_vector_only_mode),
+        )
         return model.generate_voice_clone(
             text=text,
             reference_audio=audio_data,
@@ -1214,12 +1214,12 @@ async def generate_voice_design(request: VoiceDesignRequest, http_request: Reque
     fmt, bitrate = _normalize_output(request.format, request.mp3_bitrate)
     validate_audio_format_options(request.sample_rate, request.bit_depth)
 
-    logger.info(
-        "Generating voice design: lang=%s, fmt=%s, chars=%d, description_chars=%d",
-        request.language, fmt, len(request.text), len(request.voice_description),
-    )
 
     def work(op: Operation):
+        logger.info(
+            "Generating voice design: lang=%s, fmt=%s, chars=%d, description_chars=%d",
+            request.language, fmt, len(request.text), len(request.voice_description),
+        )
         return model.generate_voice_design(
             text=request.text,
             voice_description=request.voice_description,

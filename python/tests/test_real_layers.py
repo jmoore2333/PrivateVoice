@@ -245,3 +245,56 @@ assert m._hook_handle is None
 print("ok")
 '''
     assert "ok" in assert_ok(run_python(code, timeout=300))
+
+
+@needs_qwen
+def test_long_text_is_generated_as_several_takes_with_one_clone_prompt():
+    code = r'''
+import io, threading
+from types import SimpleNamespace
+from unittest.mock import create_autospec
+import numpy as np, soundfile as sf
+from qwen_tts import Qwen3TTSModel
+from tts_server.inference import TTSModel, TAKE_GAP_SECONDS, split_for_synthesis
+from tts_server.operations import OperationCancelled
+
+buf = io.BytesIO()
+sf.write(buf, np.zeros(16000, dtype=np.float32) + 0.1, 16000, format="WAV")
+ref = buf.getvalue()
+text = " ".join(["This is one sentence of a long chapter that goes on."] * 30)
+takes = split_for_synthesis(text)
+assert len(takes) >= 4
+
+m = TTSModel()
+fake = create_autospec(Qwen3TTSModel, instance=True)
+fake.create_voice_clone_prompt.return_value = ["PROMPT"]
+fake.generate_voice_clone.side_effect = lambda **kw: ([np.ones(2400, dtype=np.float32) * 0.5], 24000)
+m.model, m.config, m.model_id, m._loaded = fake, SimpleNamespace(device="cpu"), "0.6b-base", True
+data, _ = m.generate_voice_clone(text=text, reference_audio=ref, reference_text="ref words",
+                                 x_vector_only_mode=True)
+fake.create_voice_clone_prompt.assert_called_once()
+assert fake.create_voice_clone_prompt.call_args.kwargs["x_vector_only_mode"] is True
+assert fake.generate_voice_clone.call_count == len(takes)
+for call, take in zip(fake.generate_voice_clone.call_args_list, takes):
+    assert call.kwargs == {"text": take, "language": "english", "voice_clone_prompt": ["PROMPT"]}
+info = sf.info(io.BytesIO(data))
+expected = len(takes) * 2400 + (len(takes) - 1) * int(24000 * TAKE_GAP_SECONDS)
+assert info.frames == expected, (info.frames, expected)
+
+# Custom voice: one call per take; cancel between takes stops the rest.
+fake = create_autospec(Qwen3TTSModel, instance=True)
+cancel = threading.Event()
+def gen(**kw):
+    cancel.set()  # cancelled while the first take runs
+    return [np.zeros(100, dtype=np.float32)], 24000
+fake.generate_custom_voice.side_effect = gen
+m.model, m.model_id = fake, "0.6b"
+try:
+    m.generate_custom_voice(text=text, cancel_event=cancel)
+    raise SystemExit("not cancelled")
+except OperationCancelled:
+    pass
+assert fake.generate_custom_voice.call_count == 1
+print("ok")
+'''
+    assert "ok" in assert_ok(run_python(code, timeout=300))
