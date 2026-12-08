@@ -1,10 +1,24 @@
 name: Release
 
-# Builds installers for macOS (Apple Silicon + Intel), Windows and Linux, and
-# attaches them to a draft GitHub release. Tauri cannot cross-compile, so each
-# platform builds on its own runner.
+# Builds installers for macOS (Apple Silicon), Windows and Linux and attaches
+# them to a DRAFT GitHub release together with SHA256SUMS.txt and GitHub
+# build-provenance attestations. Intel Macs are not supported. Tauri cannot
+# cross-compile, so each platform builds on its own runner.
 #
-# Trigger by pushing a version tag (v1.0.3), or manually via workflow_dispatch.
+# Nothing here ever publishes a release. A maintainer reviews the draft, writes
+# the notes and publishes it by hand. With "Immutable releases" enabled in the
+# repository settings, publishing locks the assets and the tag.
+#
+# Trigger by pushing a version tag (v1.0.5), or manually via workflow_dispatch
+# with the tag to build. Both build the tagged commit, never a branch tip.
+#
+# Job layout (least privilege):
+#   validate  contents: read     checks the tag, the versions and the release state
+#   build     contents: read     compiles on each OS; runs third-party actions and
+#                                package build scripts, so it gets no write token
+#   release   contents: write    the only job that can write: creates the draft,
+#             id-token: write    uploads the assets, signs the attestations
+#             attestations: write
 
 on:
   push:
@@ -13,16 +27,115 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag to build and attach the installers to (e.g. v1.0.3)'
+        description: 'Existing tag to build and attach the installers to (e.g. v1.0.5)'
         required: true
 
-permissions:
-  contents: write
+# Listing permissions replaces the defaults, so start from none and grant per job.
+permissions: {}
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
+  validate:
+    name: Validate tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      # The tag comes from a manual input, so it is only ever passed through the
+      # environment (never interpolated into a script) and is checked against a
+      # strict pattern before anything else uses it.
+      - name: Check the tag name and trigger
+        id: check
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::'$TAG' is not a release tag like v1.0.5 or v1.0.5-rc.1"
+            exit 1
+          fi
+          case "$EVENT:$REF" in
+            push:refs/tags/*) ;;
+            workflow_dispatch:refs/heads/main | workflow_dispatch:refs/tags/*) ;;
+            *)
+              echo "::error::Run this workflow from a version tag or from main, not from '$REF'"
+              exit 1
+              ;;
+          esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout the tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ steps.check.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Only commits that are on main can be released.
+      - name: Check the tag is on main
+        env:
+          TAG: ${{ steps.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "::error::Tag $TAG is not on main. Release only commits that were merged to main."
+            exit 1
+          fi
+
+      # CLAUDE.md: the version lives in four files. A tag that disagrees with any
+      # of them would ship installers whose version does not match the tag.
+      - name: Check the tag matches the app version
+        env:
+          TAG: ${{ steps.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          want="${TAG#v}"
+          pkg="$(jq -r .version package.json)"
+          tauri="$(jq -r .version src-tauri/tauri.conf.json)"
+          cargo="$(sed -n 's/^version = "\(.*\)"$/\1/p' src-tauri/Cargo.toml | head -n 1)"
+          py="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' python/tts_server/__init__.py | head -n 1)"
+          echo "tag=$want package.json=$pkg tauri.conf.json=$tauri Cargo.toml=$cargo __init__.py=$py"
+          for have in "$pkg" "$tauri" "$cargo" "$py"; do
+            if [ "$have" != "$want" ]; then
+              echo "::error::Version mismatch: the tag is $want but the app files say $pkg / $tauri / $cargo / $py"
+              exit 1
+            fi
+          done
+
+      # Fail fast, before any build minutes are spent. A draft is fine (the
+      # release job refreshes its assets); an already published release is not,
+      # so this workflow can never replace the installers users already have.
+      # Drafts are invisible to a read-only token, so the release job repeats
+      # this check with its own token.
+      - name: Refuse to touch a published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          state="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == env.TAG) | .draft')"
+          if printf '%s\n' "$state" | grep -qx false; then
+            echo "::error::Release $TAG is already published. Published releases are never rebuilt; cut a new patch tag instead."
+            exit 1
+          fi
+
   build:
     name: ${{ matrix.label }}
+    needs: validate
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -31,12 +144,7 @@ jobs:
             label: macOS (Apple Silicon)
             target: aarch64-apple-darwin
             args: --target aarch64-apple-darwin
-          # macos-13 (Intel) runners are deprecated and can queue indefinitely.
-          # Cross-compile the Intel slice from an arm64 runner instead.
-          - os: macos-latest
-            label: macOS (Intel)
-            target: x86_64-apple-darwin
-            args: --target x86_64-apple-darwin
+            app_arch: aarch64
           - os: ubuntu-22.04
             label: Linux (x86_64)
             target: x86_64-unknown-linux-gnu
@@ -47,7 +155,10 @@ jobs:
             args: --target x86_64-pc-windows-msvc --bundles nsis
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.validate.outputs.tag }}
+          persist-credentials: false
 
       # Tauri's Linux bundler needs webkit2gtk and its build-time deps.
       - name: Install Linux system dependencies
@@ -59,24 +170,25 @@ jobs:
             curl wget file libssl-dev libgtk-3-dev \
             libayatana-appindicator3-dev
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable (branch tip, 2026-11-15)
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
-      - uses: swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
+      # No Swatinem/rust-cache here on purpose: a restored target/ directory is
+      # not verified against anything, and release binaries should be built from
+      # source, not from cached build output.
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -90,12 +202,152 @@ jobs:
         shell: bash
         run: bash scripts/stage-resources.sh "${{ matrix.target }}"
 
-      - uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # A wrong-architecture uv would only fail on the user's machine, on first
+      # launch (this is how the Intel build shipped broken in 1.0.4).
+      - name: Check the bundled uv matches the build target
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          archs="$(lipo -archs src-tauri/resources/uv)"
+          echo "bundled uv architectures: $archs"
+          if [ "$archs" != "arm64" ]; then
+            echo "::error::Expected an arm64 uv for ${{ matrix.target }}, found: $archs"
+            exit 1
+          fi
+
+      # Build only. No tagName or releaseId is passed, so tauri-action does not
+      # touch GitHub releases and this job needs no write token. The release job
+      # publishes the files this step reports.
+      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2 (action-v0.6.2)
+        id: tauri
         with:
-          tagName: ${{ github.event.inputs.tag || github.ref_name }}
-          releaseName: PrivateVoice ${{ github.event.inputs.tag || github.ref_name }}
-          releaseDraft: true
-          prerelease: false
           args: ${{ matrix.args }}
+
+      # tauri-action reports the bundle paths as a JSON array. On macOS that is
+      # the .app directory, which it also packs into <name>.app.tar.gz next to
+      # it; the release has always shipped that archive as
+      # PrivateVoice_<arch>.app.tar.gz, so keep that name.
+      - name: Collect installers
+        shell: bash
+        env:
+          ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
+          APP_ARCH: ${{ matrix.app_arch }}
+        run: |
+          set -euo pipefail
+          if [ -z "$ARTIFACT_PATHS" ]; then
+            echo "::error::tauri-action reported no build artifacts"
+            exit 1
+          fi
+          mkdir -p release-assets
+          count=0
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            if command -v cygpath >/dev/null 2>&1; then f="$(cygpath -u "$f")"; fi
+            if [ -d "$f" ]; then
+              case "$f" in
+                *.app)
+                  [ -f "$f.tar.gz" ] || { echo "::error::$f.tar.gz was not created"; exit 1; }
+                  cp -- "$f.tar.gz" "release-assets/PrivateVoice_${APP_ARCH}.app.tar.gz"
+                  count=$((count + 1))
+                  ;;
+                *) echo "Skipping directory $f" ;;
+              esac
+              continue
+            fi
+            case "$f" in
+              *.sig) echo "Skipping signature file $f"; continue ;;
+            esac
+            cp -- "$f" release-assets/
+            count=$((count + 1))
+          done < <(printf '%s' "$ARTIFACT_PATHS" | jq -r '.[]')
+          [ "$count" -gt 0 ] || { echo "::error::No installers were collected"; exit 1; }
+          ls -l release-assets
+
+      - name: Upload installers for the release job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installers-${{ matrix.target }}
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Draft release, checksums and attestations
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # create the draft release and upload assets
+      id-token: write # sign the build-provenance attestations
+      attestations: write # store the attestations
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.validate.outputs.tag }}
+    steps:
+      - name: Download every installer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: installers-*
+          merge-multiple: true
+          path: release-assets
+
+      # A partial release (one platform failed to build) must never be offered
+      # to users, so require at least one installer of every kind.
+      - name: Check every platform produced its installer
+        run: |
+          set -euo pipefail
+          cd release-assets
+          ls -l
+          missing=0
+          for pattern in '*.dmg' '*.app.tar.gz' '*-setup.exe' '*.deb' '*.rpm' '*.AppImage'; do
+            # shellcheck disable=SC2086
+            if ! ls $pattern >/dev/null 2>&1; then
+              echo "::error::No $pattern installer was built"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          (cd release-assets && sha256sum -- * > ../SHA256SUMS.txt)
+          cat SHA256SUMS.txt
+          (cd release-assets && sha256sum --check --strict ../SHA256SUMS.txt)
+
+      # Attestations are created for every installer and for the checksum file,
+      # so a download can be verified with `gh attestation verify`.
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release-assets/*
+            SHA256SUMS.txt
+
+      # Never publishes. Published releases are never modified: if one already
+      # exists for this tag the run stops here.
+      - name: Create or refresh the draft release
+        run: |
+          set -euo pipefail
+          state="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == env.TAG) | .draft')"
+          if printf '%s\n' "$state" | grep -qx false; then
+            echo "::error::Release $TAG is already published. Published releases are never modified; cut a new patch tag instead."
+            exit 1
+          fi
+          if [ "$(printf '%s\n' "$state" | grep -c true || true)" -gt 1 ]; then
+            echo "::error::More than one draft exists for $TAG. Delete the extra drafts and re-run."
+            exit 1
+          fi
+          if ! printf '%s\n' "$state" | grep -qx true; then
+            prerelease=()
+            case "$TAG" in *-*) prerelease=(--prerelease) ;; esac
+            gh release create "$TAG" \
+              --draft --verify-tag "${prerelease[@]}" \
+              --title "PrivateVoice $TAG" \
+              --notes "Release notes pending. This is a draft created by the Release workflow."
+          fi
+          gh release upload "$TAG" release-assets/* SHA256SUMS.txt --clobber
+          echo "Draft release $TAG now has:"
+          gh release view "$TAG" --json assets --jq '.assets[].name' || true

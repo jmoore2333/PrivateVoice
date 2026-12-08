@@ -10,12 +10,55 @@ Protocol format:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import os
-import subprocess
 
 import websockets
+
+# Window owner names the PrivateVoice window can appear under (the bundle's
+# display name and its executable name).
+_OWNER_NAMES = ("PrivateVoice", "privatevoice")
+
+# JavaScript for Automation (ships with macOS, no extra tools needed): print the
+# CoreGraphics window id of the largest normal-layer on-screen window owned by
+# one of the names passed as arguments, or nothing if there is none.
+_FIND_WINDOW_JXA = """
+ObjC.import('CoreGraphics');
+function run(argv) {
+  var owners = argv.map(function (s) { return s.toLowerCase(); });
+  var raw = $.CGWindowListCopyWindowInfo(
+    $.kCGWindowListOptionOnScreenOnly | $.kCGWindowListExcludeDesktopElements,
+    $.kCGNullWindowID);
+  var list = ObjC.deepUnwrap(ObjC.castRefToObject(raw)) || [];
+  var best = null;
+  for (var i = 0; i < list.length; i++) {
+    var w = list[i];
+    if (w.kCGWindowLayer !== 0) continue;
+    if (owners.indexOf(String(w.kCGWindowOwnerName).toLowerCase()) < 0) continue;
+    var b = w.kCGWindowBounds || {};
+    var area = (b.Width || 0) * (b.Height || 0);
+    if (best === null || area > best.area) best = { id: w.kCGWindowNumber, area: area };
+  }
+  return best === null ? '' : String(best.id);
+}
+"""
+
+
+async def _find_window_id() -> str | None:
+    """CoreGraphics window id of the PrivateVoice window, or None."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "osascript", "-l", "JavaScript", "-e", _FIND_WINDOW_JXA, *_OWNER_NAMES,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
+    except Exception:
+        return None
+    window_id = stdout.decode().strip()
+    return window_id if window_id.isdigit() else None
 
 
 _msg_counter = 0
@@ -32,7 +75,7 @@ class TauriBridge:
 
     def __init__(self, url: str) -> None:
         self.url = url
-        self._ws: websockets.WebSocketClientProtocol | None = None
+        self._ws: websockets.ClientConnection | None = None
 
     async def connect(self) -> None:
         """Establish WebSocket connection to the bridge."""
@@ -78,18 +121,20 @@ class TauriBridge:
     # Screenshot
     # ------------------------------------------------------------------
 
-    async def take_screenshot(self, save_path: str, full_window: bool = True) -> dict:
-        """Capture a screenshot of the Tauri window.
+    async def take_screenshot(self, save_path: str) -> dict:
+        """Capture a screenshot of the Tauri window into `save_path`.
 
+        `save_path` is always a file the server created itself inside its private
+        output directory (see sandbox.py); it is never a caller-supplied path.
         Tries the bridge first; falls back to macOS screencapture CLI.
         """
         try:
-            return await self._bridge_screenshot(save_path, full_window)
+            return await self._bridge_screenshot(save_path)
         except (ConnectionError, Exception) as exc:
             # Fallback to macOS native screencapture
             return await self._fallback_screenshot(save_path, str(exc))
 
-    async def _bridge_screenshot(self, save_path: str, full_window: bool) -> dict:
+    async def _bridge_screenshot(self, save_path: str) -> dict:
         """Take screenshot via bridge WebSocket protocol."""
         result = await self._send_command("capture_native_screenshot", {
             "format": "png",
@@ -119,47 +164,42 @@ class TauriBridge:
 
     @staticmethod
     async def _fallback_screenshot(save_path: str, bridge_error: str) -> dict:
-        """Fall back to macOS screencapture CLI targeting the PrivateVoice window."""
-        # Find the window ID for PrivateVoice
+        """Fall back to macOS screencapture CLI targeting the PrivateVoice window.
+
+        The window is found by its CoreGraphics window id. There is deliberately
+        no interactive fallback: `screencapture -w` waits for a human to click a
+        window, which would hang an unattended test run.
+        """
+        window_id = await _find_window_id()
+        if window_id is None:
+            return {
+                "error": "Could not find a visible PrivateVoice window to capture "
+                "(is the app running and not minimized?). "
+                f"Bridge error: {bridge_error}",
+            }
+
+        cmd = ["screencapture", "-l", window_id, "-o", "-x", save_path]
         try:
-            wid_result = subprocess.run(
-                [
-                    "osascript",
-                    "-e",
-                    'tell application "System Events" to get id of first window of '
-                    '(first process whose name is "PrivateVoice")',
-                ],
-                capture_output=True,
-                text=True,
-                timeout=5,
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
             )
-            window_id = wid_result.stdout.strip()
-        except Exception:
-            window_id = None
-
-        if window_id:
-            # Capture specific window by ID
-            cmd = ["screencapture", "-l", window_id, "-o", "-x", save_path]
-        else:
-            # Capture frontmost window
-            cmd = ["screencapture", "-w", "-o", "-x", save_path]
-
-        try:
-            subprocess.run(cmd, capture_output=True, timeout=10)
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=10)
         except Exception as exc:
             return {
                 "error": f"Both bridge and screencapture failed. Bridge: {bridge_error}. CLI: {exc}",
             }
 
-        if not os.path.exists(save_path):
+        if proc.returncode != 0 or not os.path.exists(save_path) or os.path.getsize(save_path) == 0:
+            detail = stderr.decode(errors="replace").strip() if stderr else "no output"
             return {
-                "error": f"Screenshot file not created. Bridge error: {bridge_error}",
+                "error": f"Screenshot file not created ({detail}). Bridge error: {bridge_error}",
             }
 
-        size = os.path.getsize(save_path)
         return {
             "path": save_path,
-            "size_bytes": size,
+            "size_bytes": os.path.getsize(save_path),
             "method": "screencapture_fallback",
             "bridge_error": bridge_error,
         }

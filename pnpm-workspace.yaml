@@ -4,3 +4,9 @@
 # Apple Silicon, @esbuild/linux-x64 on CI), which Vite needs to bundle at all.
 allowBuilds:
   esbuild: true
+
+# Keep a single @tauri-apps/api, matching the tauri crate's minor version. The
+# plugin packages declare "^2.x", which would otherwise pull in a newer minor than
+# the Rust side and trip the Tauri CLI's JS/Rust version-mismatch check.
+overrides:
+  '@tauri-apps/api': '~2.11.1'

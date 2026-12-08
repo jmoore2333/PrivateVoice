@@ -4,9 +4,11 @@
       "command": "uv",
       "args": ["run", "--directory", "${CLAUDE_PLUGIN_ROOT}/mcp-server", "privatevoice-mcp"],
       "env": {
-        "PRIVATEVOICE_APP_PATH": "${PRIVATEVOICE_APP_PATH}",
-        "PRIVATEVOICE_API_PORT": "${PRIVATEVOICE_API_PORT}",
-        "PRIVATEVOICE_BRIDGE_PORT": "${PRIVATEVOICE_BRIDGE_PORT}"
+        "PRIVATEVOICE_APP_PATH": "${PRIVATEVOICE_APP_PATH:-/Applications/PrivateVoice.app}",
+        "PRIVATEVOICE_API_PORT": "${PRIVATEVOICE_API_PORT:-8765}",
+        "PRIVATEVOICE_BRIDGE_PORT": "${PRIVATEVOICE_BRIDGE_PORT:-9223}",
+        "PRIVATEVOICE_API_TOKEN": "${PRIVATEVOICE_API_TOKEN:-}",
+        "PRIVATEVOICE_MCP_ALLOW_FORCE_KILL": "${PRIVATEVOICE_MCP_ALLOW_FORCE_KILL:-0}"
       }
     }
   }
