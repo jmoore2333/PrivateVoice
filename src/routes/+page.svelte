@@ -906,6 +906,7 @@
       seed: localSeed,
       sample_rate: format === "wav" ? settingsStore.state.wavSampleRate : null,
       bit_depth: format === "wav" ? settingsStore.state.wavBitDepth : 16,
+      mp3_bitrate: format === "mp3" ? settingsStore.state.mp3Bitrate ?? 192 : undefined,
       // Unique, Unicode-safe names with the extension of the format in use now.
       items: buildBatchItems(batchState.files, format),
     };
@@ -1287,7 +1288,7 @@
               </span>
               {#if batchState.results.length > 0}
                 <button
-                  class="px-3 py-2 rounded-lg bg-[var(--color-accent)] text-white text-sm font-medium hover:bg-[var(--color-accent-hover)]"
+                  class="px-3 py-2 rounded-lg bg-[var(--color-accent)] text-[var(--color-on-accent)] text-sm font-medium hover:bg-[var(--color-accent-hover)]"
                   onclick={() => batchStore.downloadResults()}
                 >
                   Download ZIP
@@ -1318,8 +1319,8 @@
     <div
       class="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg text-sm font-medium shadow-lg transition-all
         {saveNotification.type === 'success'
-          ? 'bg-emerald-500/90 text-white'
-          : 'bg-red-500/90 text-white'}"
+          ? 'bg-emerald-500 text-neutral-950'
+          : 'bg-red-700 text-white'}"
     >
       {saveNotification.message}
     </div>
@@ -1412,7 +1413,7 @@
           Cancel
         </button>
         <button
-          class="px-3 py-1.5 text-sm rounded-lg bg-[var(--color-accent)] text-white hover:bg-[var(--color-accent-hover)]"
+          class="px-3 py-1.5 text-sm rounded-lg bg-[var(--color-accent)] text-[var(--color-on-accent)] hover:bg-[var(--color-accent-hover)]"
           onclick={commitRename}
         >
           Save

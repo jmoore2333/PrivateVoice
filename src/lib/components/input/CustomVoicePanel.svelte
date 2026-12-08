@@ -226,7 +226,7 @@
   {#if !batchMode}
     <!-- Generate Button -->
     <button
-      class="w-full py-3 rounded-lg bg-[var(--color-accent)] text-white font-medium hover:bg-[var(--color-accent-hover)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+      class="w-full py-3 rounded-lg bg-[var(--color-accent)] text-[var(--color-on-accent)] font-medium hover:bg-[var(--color-accent-hover)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
       disabled={!text.trim() || isGenerating || modelLoading || !modelSupported}
       onclick={onGenerate}
     >

@@ -647,7 +647,7 @@
   <div class="flex items-center gap-3">
     {#if isRecording}
       <button
-        class="flex items-center gap-2 px-4 py-2 rounded-lg bg-red-500 text-white hover:bg-red-600 transition-colors"
+        class="flex items-center gap-2 px-4 py-2 rounded-lg bg-red-700 text-white hover:bg-red-800 transition-colors"
         onclick={stopRecording}
       >
         <span class="w-3 h-3 rounded-sm bg-white"></span>

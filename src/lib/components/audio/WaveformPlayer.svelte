@@ -113,7 +113,7 @@
   <!-- Controls -->
   <div class="flex items-center gap-4">
     <button
-      class="w-10 h-10 flex items-center justify-center rounded-full bg-[var(--color-accent)] text-white hover:bg-[var(--color-accent-hover)] transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+      class="w-10 h-10 flex items-center justify-center rounded-full bg-[var(--color-accent)] text-[var(--color-on-accent)] hover:bg-[var(--color-accent-hover)] transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
       onclick={togglePlay}
       disabled={!audioUrl}
       aria-label={isPlaying ? 'Pause' : 'Play'}

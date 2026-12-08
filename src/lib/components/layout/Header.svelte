@@ -116,7 +116,7 @@
       <button
         class="relative px-3 py-1.5 rounded-md text-sm font-medium transition-colors whitespace-nowrap
           {currentMode === mode.id
-            ? 'bg-[var(--color-accent)] text-white'
+            ? 'bg-[var(--color-accent)] text-[var(--color-on-accent)]'
             : isCompatible
               ? 'text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-bg-hover)]'
               : 'text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-hover)]'}"

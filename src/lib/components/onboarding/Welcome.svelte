@@ -106,7 +106,7 @@
                 <div>
                   <span class="font-medium text-[var(--color-text-primary)]">{model.name}</span>
                   {#if model.recommended}
-                    <span class="ml-2 text-xs px-2 py-0.5 rounded bg-[var(--color-accent)] text-white">
+                    <span class="ml-2 text-xs px-2 py-0.5 rounded bg-[var(--color-accent)] text-[var(--color-on-accent)]">
                       Recommended
                     </span>
                   {/if}
@@ -125,7 +125,7 @@
       <button
         data-welcome-start
         onclick={handleGetStarted}
-        class="w-full py-3 rounded-lg bg-[var(--color-accent)] text-white font-medium hover:bg-[var(--color-accent-hover)] transition-colors"
+        class="w-full py-3 rounded-lg bg-[var(--color-accent)] text-[var(--color-on-accent)] font-medium hover:bg-[var(--color-accent-hover)] transition-colors"
       >
         Get Started
       </button>

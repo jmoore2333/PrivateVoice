@@ -304,6 +304,32 @@ describe("ttsStore", () => {
   // generate() success paths
   // ==========================================================================
   describe("generate() success paths", () => {
+    it("sends the MP3 bitrate from Settings when exporting MP3", async () => {
+      const { settingsStore } = await import("./settingsStore.svelte");
+      vi.mocked(ttsClient.getModelStatus).mockResolvedValue({
+        loaded: true,
+        model_id: "0.6b",
+        device: "mps",
+        memory: { device: "mps", total_gb: 16, available_gb: 8 },
+      });
+      vi.mocked(ttsClient.health).mockResolvedValue({ status: "ok", version: "1.0" });
+      await ttsStore.checkServerHealth();
+      vi.mocked(ttsClient.generateCustomVoice).mockResolvedValue(new Blob(["x"], { type: "audio/mpeg" }));
+
+      settingsStore.updateSetting("exportFormat", "mp3");
+      settingsStore.updateSetting("mp3Bitrate", 320);
+      try {
+        ttsStore.setText("Hello");
+        await ttsStore.generate();
+        expect(ttsClient.generateCustomVoice).toHaveBeenCalledWith(
+          expect.objectContaining({ format: "mp3", mp3_bitrate: 320 })
+        );
+      } finally {
+        settingsStore.updateSetting("exportFormat", "wav");
+        settingsStore.updateSetting("mp3Bitrate", 192);
+      }
+    });
+
     it("generates custom voice audio successfully", async () => {
       const mockBlob = new Blob(["audio-data"], { type: "audio/wav" });
 

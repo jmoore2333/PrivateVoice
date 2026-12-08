@@ -118,6 +118,8 @@ export interface CustomVoiceRequest {
   seed?: number | null;
   sample_rate?: number | null;
   bit_depth?: number;
+  /** kbps, used when format is mp3 (128, 192, 256 or 320). */
+  mp3_bitrate?: number;
 }
 
 export interface VoiceDesignRequest {
@@ -129,6 +131,8 @@ export interface VoiceDesignRequest {
   seed?: number | null;
   sample_rate?: number | null;
   bit_depth?: number;
+  /** kbps, used when format is mp3 (128, 192, 256 or 320). */
+  mp3_bitrate?: number;
 }
 
 export interface VoiceCloneRequestOptions {
@@ -138,6 +142,8 @@ export interface VoiceCloneRequestOptions {
   seed?: number | null;
   sample_rate?: number | null;
   bit_depth?: number;
+  /** kbps, used when format is mp3 (128, 192, 256 or 320). */
+  mp3_bitrate?: number;
 }
 
 export interface BatchItem {
@@ -572,6 +578,9 @@ class TTSClient {
     }
     if (typeof options?.bit_depth === "number") {
       formData.append("bit_depth", options.bit_depth.toString());
+    }
+    if (typeof options?.mp3_bitrate === "number") {
+      formData.append("mp3_bitrate", options.mp3_bitrate.toString());
     }
 
     return this.withGenerationSignal("single", SINGLE_GENERATION_TIMEOUT_MS, async (signal) => {

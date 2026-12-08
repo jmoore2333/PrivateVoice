@@ -309,6 +309,7 @@ function createTTSStore() {
       const format = settingsStore.state.exportFormat || "wav";
       const sampleRate = format === "wav" ? settingsStore.state.wavSampleRate : null;
       const bitDepth = format === "wav" ? settingsStore.state.wavBitDepth : 16;
+      const mp3Bitrate = format === "mp3" ? settingsStore.state.mp3Bitrate ?? 192 : undefined;
 
       switch (state.mode) {
         case "custom-voice":
@@ -331,6 +332,7 @@ function createTTSStore() {
             seed: state.seed,
             sample_rate: sampleRate,
             bit_depth: bitDepth,
+            mp3_bitrate: mp3Bitrate,
           });
           break;
 
@@ -352,6 +354,7 @@ function createTTSStore() {
               seed: state.seed,
               sample_rate: sampleRate,
               bit_depth: bitDepth,
+              mp3_bitrate: mp3Bitrate,
             }
           );
           break;
@@ -369,6 +372,7 @@ function createTTSStore() {
             seed: state.seed,
             sample_rate: sampleRate,
             bit_depth: bitDepth,
+            mp3_bitrate: mp3Bitrate,
           });
           break;
       }
