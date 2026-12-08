@@ -8,7 +8,7 @@ Local, private text-to-speech for Apple Silicon.
 
 ### Installation
 
-1. Download the `.dmg` from [Releases](https://github.com/jmoore/PrivateVoice/releases)
+1. Download the `.dmg` from [Releases](https://github.com/jmoore2333/PrivateVoice/releases)
 2. Drag **PrivateVoice** to your Applications folder
 3. Double-click to launch
 
