@@ -197,24 +197,57 @@ def scenario_tampered_repaired_online() -> None:
     from tests.fake_hub import FakeHub
 
     files = fake_files()
-    hub = FakeHub({REPO: {REVISION: files}}).start()
+    hub = FakeHub({REPO: {REVISION: files}}, chunk_delay=0.01).start()
     _setup_env(hub.url)
     from tts_server import model_registry as registry
+    from tts_server.download_tracker import get_download_tracker
 
+    registry.PROGRESS_POLL_INTERVAL = 0.02
     spec = fake_spec(files)
     path = registry.resolve_model(spec)
     blob = (path / "model.safetensors").resolve()
     data = bytearray(blob.read_bytes())
     data[100] ^= 0xFF  # same size, different content
     blob.write_bytes(bytes(data))
+    # A second, small corrupt file: it finishes first, so progress has a
+    # visible step between 0 and the repair total.
+    side = (path / "speech_tokenizer/config.json").resolve()
+    side.write_bytes(side.read_bytes().replace(b"12hz", b"12HZ"))
     calls_before = len(hub.requests)
-    path = registry.resolve_model(spec)
+
+    # Wired up the way transcription.py / translation.py use the tracker.
+    tracker = get_download_tracker()
+    tracker.reset()
+    progress: list[tuple[int, int]] = []
+    statuses: list[str] = []
+    started: list[bool] = []
+
+    def on_progress(done: int, total: int) -> None:
+        tracker.set_bytes(done, total)
+        progress.append((done, total))
+        statuses.append(tracker.get_progress().status)
+
+    def on_start() -> None:
+        started.append(True)
+        tracker.start_session(file_name=spec.label, total_bytes=spec.total_bytes)
+
+    path = registry.resolve_model(spec, on_progress=on_progress, on_download_start=on_start)
+    if tracker.is_downloading():
+        tracker.complete_download()
     repaired = hashlib.sha256((path / "model.safetensors").read_bytes()).hexdigest()
     paths = hub.request_paths()[calls_before:]
     hub.stop()
     _emit({
         "repaired": repaired == hashlib.sha256(files["model.safetensors"]).hexdigest(),
         "refetched": paths,
+        "download_started_calls": len(started),
+        "progress_first": progress[0] if progress else None,
+        "progress_last": progress[-1] if progress else None,
+        "progress_intermediate": any(0 < d < t for d, t in progress),
+        "statuses": sorted(set(statuses)),
+        "tracker_bytes": tracker.get_progress().bytes_downloaded,
+        "tracker_final": tracker.get_progress().status,
+        "repair_total": len(files["model.safetensors"]) + len(files["speech_tokenizer/config.json"]),
     })
 
 

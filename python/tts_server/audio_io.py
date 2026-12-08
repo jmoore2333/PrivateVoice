@@ -21,11 +21,18 @@ from typing import Optional
 
 logger = logging.getLogger("tts_server")
 
-# Voice-clone reference audio. Shorter clips make the speech tokenizer fail;
-# longer ones only add prompt length (about 12 positions per second, on every
-# generation step) without improving the clone.
+# Voice-clone reference audio. Shorter clips make the speech tokenizer fail.
 REFERENCE_MIN_SECONDS = 0.5
-REFERENCE_MAX_SECONDS = 60.0
+# Hard ceiling on any reference. Recordings and saved voice profiles have no
+# length cap in the app, and before v1.0.5 the server accepted any length, so
+# this is a resource guard set well above real use rather than a quality limit.
+# In ICL (transcript) mode the whole clip is used, because the transcript must
+# match the audio; a long clip only adds prompt length (about 12 positions per
+# second, on every generation step).
+REFERENCE_MAX_SECONDS = 300.0
+# In x-vector-only mode only the speaker embedding is taken from the clip, and
+# a few seconds are enough, so longer clips are trimmed to their start.
+REFERENCE_XVECTOR_SECONDS = 60.0
 
 # Audio sent to Whisper.
 TRANSCRIPTION_MAX_SECONDS = 600.0
@@ -171,8 +178,13 @@ def decode_reference_audio(
     *,
     min_seconds: float = REFERENCE_MIN_SECONDS,
     max_seconds: float = REFERENCE_MAX_SECONDS,
+    trim_seconds: Optional[float] = None,
 ):
-    """Decode a voice-clone reference. Returns (float32 mono samples, sample_rate)."""
+    """Decode a voice-clone reference. Returns (float32 mono samples, sample_rate).
+
+    Clips longer than ``max_seconds`` are rejected. When ``trim_seconds`` is
+    given, a clip longer than that is cut to its first ``trim_seconds``.
+    """
     kind = "Reference audio"
     fmt = sniff_audio_format(data)
     if fmt not in LIBSNDFILE_FORMATS:
@@ -187,6 +199,10 @@ def decode_reference_audio(
             f"Use at least {min_seconds:g} seconds of clear speech.",
             too_long=False,
         )
+    if trim_seconds is not None and duration > trim_seconds:
+        keep = int(trim_seconds * rate)
+        logger.info("Reference audio trimmed from %.1f s to %.1f s", duration, keep / rate)
+        samples = samples[:keep].copy()
     return samples, rate
 
 

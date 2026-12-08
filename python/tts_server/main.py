@@ -20,6 +20,15 @@ import zipfile
 if hasattr(signal, 'SIGPIPE'):
     signal.signal(signal.SIGPIPE, signal.SIG_IGN)
 
+from .lifeline import start_parent_lifeline
+
+# When run as the sidecar (python -m tts_server.main), watch for the app's
+# death before the slow torch/qwen imports below, so an app that crashes
+# during startup does not leave an orphan behind. No-op unless
+# TTS_PARENT_LIFELINE=1.
+if __name__ == "__main__":
+    start_parent_lifeline()
+
 import warnings
 # Suppress expected warnings from optional dependencies on Windows:
 # - sox: not needed for core TTS (only used by some audio preprocessing)
@@ -501,6 +510,13 @@ def validate_model_supports_mode(model_id: str, mode: str) -> None:
 
 
 def _require_loaded_for(model, mode: str) -> None:
+    """400 unless a model that supports ``mode`` is loaded.
+
+    Call it only while holding the gate: during a model switch the old model
+    is unloaded before the new one finishes loading, and a request checked
+    outside the gate in that window would get "Model not loaded" instead of
+    the 409 for a running load (contract C4).
+    """
     if not model.is_loaded:
         raise HTTPException(status_code=400, detail="Model not loaded")
     validate_model_supports_mode(model.model_id, mode)
@@ -1092,14 +1108,20 @@ def _generation_id(request: Request) -> Optional[str]:
 
 async def _run_generation(
     http_request: Request,
+    mode: str,
     description: str,
     work: Callable[[Operation], Any],
     what: str,
 ):
-    """Run one generation under the gate; map cancel, busy and errors."""
+    """Run one generation under the gate; map cancel, busy and errors.
+
+    The loaded-model and mode checks run inside the gate, so a request that
+    arrives while a model is loading gets 409, not "Model not loaded".
+    """
     model = get_model()
 
     def guarded(op: Operation):
+        _require_loaded_for(model, mode)
         try:
             return work(op)
         finally:
@@ -1123,7 +1145,6 @@ async def _run_generation(
 async def generate_custom_voice(request: CustomVoiceRequest, http_request: Request):
     """Generate speech using a preset speaker voice."""
     model = get_model()
-    _require_loaded_for(model, "custom-voice")
     _check_text(request.text)
     _check_optional_text(request.instruction, label="Instruction", limit=MAX_INSTRUCTION_LENGTH)
     fmt, bitrate = _normalize_output(request.format, request.mp3_bitrate)
@@ -1149,7 +1170,8 @@ async def generate_custom_voice(request: CustomVoiceRequest, http_request: Reque
             cancel_event=op.cancel_event,
         )
 
-    return await _run_generation(http_request, "generating speech", work, "Custom voice generation")
+    return await _run_generation(http_request, "custom-voice", "generating speech", work,
+                                 "Custom voice generation")
 
 
 @app.post("/generate/voice-clone")
@@ -1168,7 +1190,6 @@ async def generate_voice_clone(
 ):
     """Generate speech by cloning a reference voice."""
     model = get_model()
-    _require_loaded_for(model, "voice-clone")
     _check_text(text)
     _check_optional_text(reference_text, label="Reference text", limit=MAX_REFERENCE_TEXT_LENGTH)
     fmt, bitrate = _normalize_output(format, mp3_bitrate)
@@ -1201,14 +1222,14 @@ async def generate_voice_clone(
             cancel_event=op.cancel_event,
         )
 
-    return await _run_generation(http_request, "generating speech", work, "Voice clone generation")
+    return await _run_generation(http_request, "voice-clone", "generating speech", work,
+                                 "Voice clone generation")
 
 
 @app.post("/generate/voice-design")
 async def generate_voice_design(request: VoiceDesignRequest, http_request: Request):
     """Generate speech with a novel voice from description."""
     model = get_model()
-    _require_loaded_for(model, "voice-design")
     _check_text(request.text)
     _check_text(request.voice_description, label="Voice description", limit=MAX_VOICE_DESCRIPTION_LENGTH)
     fmt, bitrate = _normalize_output(request.format, request.mp3_bitrate)
@@ -1233,7 +1254,8 @@ async def generate_voice_design(request: VoiceDesignRequest, http_request: Reque
             cancel_event=op.cancel_event,
         )
 
-    return await _run_generation(http_request, "generating speech", work, "Voice design generation")
+    return await _run_generation(http_request, "voice-design", "generating speech", work,
+                                 "Voice design generation")
 
 
 class _BatchItemFailed(Exception):
@@ -1267,17 +1289,12 @@ async def generate_batch(request: BatchRequest, http_request: Request):
     """
     model = get_model()
 
-    if not model.is_loaded:
-        raise HTTPException(status_code=400, detail="Model not loaded")
-
     mode = (request.mode or "").strip().lower()
     if mode not in SUPPORTED_BATCH_MODES:
         raise HTTPException(
             status_code=400,
             detail=f"Unsupported mode: {request.mode}. Allowed values: {list(SUPPORTED_BATCH_MODES)}",
         )
-
-    validate_model_supports_mode(model.model_id, mode)
 
     if not request.items:
         raise HTTPException(status_code=400, detail="Batch items cannot be empty")
@@ -1328,6 +1345,13 @@ async def generate_batch(request: BatchRequest, http_request: Request):
         op = _gate.acquire("batch", f"a batch of {total} items", op_id=_generation_id(http_request))
     except OperationBusy as busy:
         raise _busy(busy) from None
+    # Checked under the gate (see _require_loaded_for).
+    try:
+        _require_loaded_for(model, mode)
+    except HTTPException:
+        _gate.release(op)
+        op.result.set_result(None)
+        raise
 
     _batch_progress.start(total)
     logger.info("Starting batch generation: mode=%s, items=%d, fmt=%s, chars=%d",
@@ -1725,6 +1749,9 @@ async def shutdown():
 def main():
     """Run the server."""
     import uvicorn
+
+    # Exit when the Tauri shell goes away (TTS_PARENT_LIFELINE=1 only).
+    start_parent_lifeline()
 
     port = int(os.environ.get("TTS_SERVER_PORT", "8765"))
     host = resolve_bind_host()

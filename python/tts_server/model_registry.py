@@ -446,9 +446,18 @@ class _ProgressPoller:
     get byte progress.
     """
 
-    def __init__(self, spec: ModelSpec, callback: Optional[ProgressCallback]):
+    def __init__(
+        self,
+        spec: ModelSpec,
+        callback: Optional[ProgressCallback],
+        *,
+        measure: Optional[Callable[[], int]] = None,
+        total: Optional[int] = None,
+    ):
         self._spec = spec
         self._callback = callback
+        self._measure = measure if measure is not None else (lambda: downloaded_bytes(spec))
+        self._total = spec.total_bytes if total is None else int(total)
         self._interval = PROGRESS_POLL_INTERVAL
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -457,7 +466,7 @@ class _ProgressPoller:
         if self._callback is None:
             return
         try:
-            self._callback(downloaded_bytes(self._spec), self._spec.total_bytes)
+            self._callback(min(self._measure(), self._total), self._total)
         except Exception:  # pragma: no cover - progress must never break a download
             logger.debug("Download progress callback failed", exc_info=True)
 
@@ -518,7 +527,53 @@ def download_snapshot(spec: ModelSpec, on_progress: Optional[ProgressCallback] =
     return path
 
 
-def _redownload_files(spec: ModelSpec, paths: list[str]) -> None:
+def _repair_progress(spec: ModelSpec, paths: list[str]) -> tuple[Callable[[], int], int]:
+    """Measure progress of re-downloading ``paths`` only, against their pinned sizes.
+
+    downloaded_bytes() would count the intact files and the corrupt copies
+    already on disk, so the bar would start near 100%. Here a file counts as
+    done once its cached copy has been replaced (new inode or mtime), and a
+    file in flight counts by its ``.incomplete`` blob.
+    """
+    snapshot = _repo_cache_dir(spec.repo_id) / "snapshots" / spec.revision
+    blobs = _repo_cache_dir(spec.repo_id) / "blobs"
+    wanted = set(paths)
+    pinned = [p for p in spec.files if p.path in wanted]
+    total = sum(p.size for p in pinned)
+
+    def identity(path: str):
+        try:
+            st = (snapshot / path).stat()
+        except OSError:
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+    before = {p.path: identity(p.path) for p in pinned}
+
+    def measure() -> int:
+        done = 0
+        for p in pinned:
+            now = identity(p.path)
+            if now is not None and now != before[p.path]:
+                done += min(now[2], p.size)
+        try:
+            with os.scandir(blobs) as entries:
+                for entry in entries:
+                    if entry.name.endswith(".incomplete"):
+                        try:
+                            done += entry.stat().st_size
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+        return min(done, total)
+
+    return measure, total
+
+
+def _redownload_files(
+    spec: ModelSpec, paths: list[str], on_progress: Optional[ProgressCallback] = None,
+) -> None:
     """Fetch ``paths`` again from the pinned commit, replacing the cached copies.
 
     Uses snapshot_download rather than hf_hub_download: when the Hub is
@@ -528,13 +583,16 @@ def _redownload_files(spec: ModelSpec, paths: list[str]) -> None:
     from huggingface_hub import snapshot_download
 
     _disable_hub_progress_bars()
+    measure, total = _repair_progress(spec, paths)
+    logger.info("Re-downloading %d file(s) of %s (%s)", len(paths), spec.label, _size_text(total))
     try:
-        snapshot_download(
-            repo_id=spec.repo_id,
-            revision=spec.revision,
-            allow_patterns=list(paths),
-            force_download=True,
-        )
+        with _ProgressPoller(spec, on_progress, measure=measure, total=total):
+            snapshot_download(
+                repo_id=spec.repo_id,
+                revision=spec.revision,
+                allow_patterns=list(paths),
+                force_download=True,
+            )
     except Exception as exc:
         raise _download_failure(spec, exc) from exc
 
@@ -728,9 +786,13 @@ def resolve_model(
             "%s: %d pinned file(s) failed verification (%s); downloading them again",
             spec.label, len(failed), ", ".join(failed),
         )
+        # Start a download session so /download-progress shows the repair;
+        # without it the tracker ignores byte updates and the UI looks hung.
+        if on_download_start is not None:
+            on_download_start()
         try:
             if _is_canonical_snapshot(spec, snapshot):
-                _redownload_files(spec, failed)
+                _redownload_files(spec, failed, on_progress)
             else:
                 # Found under a cache alias (renamed repo): fetch a clean copy
                 # under the canonical name instead of patching the alias.

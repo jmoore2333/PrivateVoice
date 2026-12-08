@@ -825,12 +825,12 @@ class TestVoiceCloneErrorCodes:
 
         mock_model = _make_mock_model(loaded=True, model_id="0.6b-base")
         mock_model.generate_voice_clone.side_effect = AudioDurationError(
-            "Reference audio is longer than the 60.0 seconds limit. Use a shorter clip.", too_long=True
+            "Reference audio is longer than the 300.0 seconds limit. Use a shorter clip.", too_long=True
         )
         mock_get_model.return_value = mock_model
         resp = self._post_clone(mock_model)
         assert resp.status_code == 413
-        assert "60.0 seconds" in resp.json()["detail"]
+        assert "300.0 seconds" in resp.json()["detail"]
 
     @patch("tts_server.main.get_model")
     def test_out_of_memory_returns_503_without_internals(self, mock_get_model):
