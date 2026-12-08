@@ -81,24 +81,14 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      # main bundles the uv binary + Python source and installs dependencies on
-      # first launch (see scripts/build-release.sh) — there is no PyInstaller
-      # sidecar. Reuse the repo's own scripts so CI and local builds cannot drift.
-      - name: Download uv binary
+      # Stage the bundle resources for the TARGET (never the host): the
+      # checksum-verified uv, the server source without bytecode, and one
+      # hash-locked dependency export per torch variant. Fails on a stale
+      # python/uv.lock and, for x86_64-apple-darwin, with "Intel Macs are not
+      # supported". build.rs re-checks the staged files in release builds.
+      - name: Stage bundle resources
         shell: bash
-        run: bash scripts/download-uv.sh
-
-      - name: Stage Python source into Tauri resources
-        shell: bash
-        run: |
-          mkdir -p src-tauri/resources
-          rm -rf src-tauri/resources/tts_server
-          cp -r python/tts_server src-tauri/resources/tts_server
-          cp python/requirements.txt src-tauri/resources/requirements.txt
-
-      - name: Verify dependency hash
-        shell: bash
-        run: bash scripts/verify-dependency-hash.sh
+        run: bash scripts/stage-resources.sh "${{ matrix.target }}"
 
       - uses: tauri-apps/tauri-action@v0
         env:
