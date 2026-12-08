@@ -102,10 +102,18 @@ function parseIndex(text: string): StoredItem[] | null {
   }
 }
 
+/**
+ * One index file, read. An I/O failure ('ioError') and bytes that are not a
+ * valid index ('corrupt') are different things: only a corrupt file may be
+ * replaced by the backup. A read that merely failed (a locked file, a passing
+ * permission error) says nothing about the file, and the backup is by design
+ * one write behind, so restoring it would silently drop the newest change.
+ */
 type IndexFileRead =
   | { kind: 'missing' }
   | { kind: 'ok'; items: StoredItem[]; text: string }
-  | { kind: 'bad'; error: string };
+  | { kind: 'ioError'; error: string }
+  | { kind: 'corrupt'; error: string; text: string };
 
 async function readIndexFile(fs: FsModule, path: string): Promise<IndexFileRead> {
   const opts = { baseDir: fs.BaseDirectory.AppData };
@@ -115,7 +123,7 @@ async function readIndexFile(fs: FsModule, path: string): Promise<IndexFileRead>
     // permission problem used to let the next save erase the real index.
     present = !!(await fs.exists(path, opts));
   } catch (e) {
-    return { kind: 'bad', error: errorText(e) };
+    return { kind: 'ioError', error: errorText(e) };
   }
   if (!present) return { kind: 'missing' };
 
@@ -123,37 +131,66 @@ async function readIndexFile(fs: FsModule, path: string): Promise<IndexFileRead>
   try {
     text = await fs.readTextFile(path, opts);
   } catch (e) {
-    return { kind: 'bad', error: errorText(e) };
+    return { kind: 'ioError', error: errorText(e) };
   }
   const items = parseIndex(text);
   return items
     ? { kind: 'ok', items, text }
-    : { kind: 'bad', error: `${path} is damaged (not a valid library index)` };
+    : { kind: 'corrupt', error: `${path} is damaged (not a valid library index)`, text };
 }
+
+/** Read a file, retrying once after a short pause if the read itself failed. */
+async function readIndexFileWithRetry(fs: FsModule, path: string): Promise<IndexFileRead> {
+  const first = await readIndexFile(fs, path);
+  if (first.kind !== 'ioError') return first;
+  await sleep(RENAME_RETRY_DELAY_MS);
+  return readIndexFile(fs, path);
+}
+
+/** Why the library could not be opened: a damaged index, or a failure to read. */
+export type LibraryLoadErrorKind = 'corrupt' | 'io';
 
 type IndexRead =
   | { kind: 'missing' }
-  | { kind: 'ok'; items: StoredItem[]; text: string; restoredFromBackup: boolean; mainDamaged: boolean }
-  | { kind: 'unreadable'; error: string };
+  | {
+      kind: 'ok';
+      items: StoredItem[];
+      text: string;
+      restoredFromBackup: boolean;
+      /** Raw text of a corrupt index.json that the backup replaced. */
+      damagedMainText: string | null;
+    }
+  | { kind: 'unreadable'; reason: LibraryLoadErrorKind; error: string };
 
 async function readIndex(fs: FsModule): Promise<IndexRead> {
-  const main = await readIndexFile(fs, INDEX_FILE);
+  const main = await readIndexFileWithRetry(fs, INDEX_FILE);
   if (main.kind === 'ok') {
-    return { kind: 'ok', items: main.items, text: main.text, restoredFromBackup: false, mainDamaged: false };
+    return { kind: 'ok', items: main.items, text: main.text, restoredFromBackup: false, damagedMainText: null };
+  }
+  if (main.kind === 'ioError') {
+    // The newest index may be perfectly fine; do not fall back to the older
+    // backup. The store goes read-only and offers Try again.
+    return { kind: 'unreadable', reason: 'io', error: main.error };
   }
 
-  const backup = await readIndexFile(fs, INDEX_BAK);
+  const backup = await readIndexFileWithRetry(fs, INDEX_BAK);
   if (backup.kind === 'ok') {
     return {
       kind: 'ok',
       items: backup.items,
       text: backup.text,
       restoredFromBackup: true,
-      mainDamaged: main.kind === 'bad',
+      damagedMainText: main.kind === 'corrupt' ? main.text : null,
     };
   }
   if (main.kind === 'missing' && backup.kind === 'missing') return { kind: 'missing' };
-  return { kind: 'unreadable', error: main.kind === 'bad' ? main.error : (backup as { error: string }).error };
+  if (backup.kind === 'ioError') return { kind: 'unreadable', reason: 'io', error: backup.error };
+  // Neither file holds a usable index: at least one is corrupt, none failed to read.
+  return {
+    kind: 'unreadable',
+    reason: 'corrupt',
+    error: main.kind === 'corrupt' ? main.error : (backup as { error: string }).error,
+  };
 }
 
 /**
@@ -260,6 +297,11 @@ export function createLibraryStore() {
   let initialized = $state(false);
   /** Set when the index cannot be read; all writes are refused while set. */
   let loadError = $state<string | null>(null);
+  /**
+   * What kind of failure loadError is: 'corrupt' (no usable index on disk; a
+   * new index may be started) or 'io' (reading failed; try again).
+   */
+  let loadErrorKind = $state<LibraryLoadErrorKind | null>(null);
   /** Set when index.json was unusable and the backup copy was loaded instead. */
   let restoredFromBackup = $state(false);
 
@@ -337,6 +379,7 @@ export function createLibraryStore() {
     const result = await readIndex(fs);
     if (result.kind === 'unreadable') {
       loadError = result.error;
+      loadErrorKind = result.reason;
       console.error('Library index could not be read; refusing to overwrite it:', result.error);
       return;
     }
@@ -345,21 +388,36 @@ export function createLibraryStore() {
       return;
     }
 
+    if (result.restoredFromBackup && result.damagedMainText !== null) {
+      // Keep a copy of the damaged index for manual recovery BEFORE any save
+      // can replace it. Write the bytes already read rather than renaming:
+      // that works even if index.json is locked, and the copy is kept whatever
+      // happens next. If even that fails, stay read-only: the next save would
+      // otherwise overwrite the only copy.
+      try {
+        await fs.writeTextFile(
+          `${LIBRARY_DIR}/index.damaged-${Date.now()}.json`,
+          result.damagedMainText,
+          opts
+        );
+      } catch (e) {
+        loadError = `Could not keep a copy of the damaged library index: ${errorText(e)}`;
+        loadErrorKind = 'io';
+        console.error('Could not set the damaged library index aside; staying read-only:', e);
+        return;
+      }
+      try {
+        await fs.remove(INDEX_FILE, opts);
+      } catch (e) {
+        // Harmless: the copy is safe, and the next save replaces index.json.
+        console.warn('Could not remove the damaged library index:', e);
+      }
+    }
+
     lastGoodIndexText = result.text;
     if (result.restoredFromBackup) {
       restoredFromBackup = true;
       console.warn('Library index was unusable; loaded index.json.bak instead.');
-      if (result.mainDamaged) {
-        // Keep the damaged file for manual recovery before any save replaces it.
-        try {
-          await fs.rename(INDEX_FILE, `${LIBRARY_DIR}/index.damaged-${Date.now()}.json`, {
-            oldPathBaseDir: fs.BaseDirectory.AppData,
-            newPathBaseDir: fs.BaseDirectory.AppData,
-          });
-        } catch (e) {
-          console.warn('Could not set the damaged library index aside:', e);
-        }
-      }
     }
 
     const visible: LibraryItem[] = [];
@@ -376,8 +434,12 @@ export function createLibraryStore() {
       // Verify rather than trust: the flag lives in index.json but the bytes
       // live on disk, and an item that claims a voice it can't deliver is
       // exactly the failure issue #11 removed.
+      // Only a definite "missing" clears the flag. An unknown answer (the
+      // check threw) keeps it: clearing it here would be written back by the
+      // next save and permanently stop offering the voice for reuse.
       const hasReference =
-        !!stored.metadata?.hasReferenceAudio && (await existsQuietly(fs, refFileName(stored.id))) === true;
+        !!stored.metadata?.hasReferenceAudio &&
+        (await existsQuietly(fs, refFileName(stored.id))) !== false;
 
       visible.push({
         ...stored,
@@ -400,6 +462,7 @@ export function createLibraryStore() {
   async function init() {
     if (initialized) return;
     loadError = null;
+    loadErrorKind = null;
     restoredFromBackup = false;
     hiddenEntries = [];
 
@@ -413,6 +476,7 @@ export function createLibraryStore() {
         // switch to metadata-only storage (which used to report "Saved" while
         // the audio was never written).
         loadError = errorText(e);
+        loadErrorKind = 'io';
         console.error('Library could not be opened:', e);
       }
     } else {
@@ -451,6 +515,20 @@ export function createLibraryStore() {
   // Start initialization
   const ready = init();
 
+  /**
+   * Every operation that ends in an index write runs through this chain, one
+   * at a time. Overlapping writes (Cmd+S twice, Enter twice in Rename, two
+   * quick deletes) used to share the temp file and roll back to snapshots
+   * taken before each other's changes, which could drop a save that had been
+   * reported as successful. The chain starts after the initial load.
+   */
+  let writeChain: Promise<unknown> = ready;
+  function serialized<T>(fn: () => Promise<T>): Promise<T> {
+    const run = writeChain.then(fn);
+    writeChain = run.catch(() => undefined);
+    return run;
+  }
+
   return {
     get recent() { return recent; },
     get saved() { return saved; },
@@ -458,6 +536,8 @@ export function createLibraryStore() {
     get initialized() { return initialized; },
     /** Why the library is read-only, or null when it is writable. */
     get loadError() { return loadError; },
+    /** 'corrupt' when no usable index exists, 'io' when reading failed; null when writable. */
+    get loadErrorKind() { return loadErrorKind; },
     /** True when index.json was unusable and its backup was loaded. */
     get restoredFromBackup() { return restoredFromBackup; },
     /** Resolves when the initial load has finished. */
@@ -465,8 +545,10 @@ export function createLibraryStore() {
 
     /** Re-read the persisted library from disk/localStorage. */
     async reload() {
-      initialized = false;
-      await init();
+      await serialized(async () => {
+        initialized = false;
+        await init();
+      });
     },
 
     dismissRestoreNotice() {
@@ -478,27 +560,49 @@ export function createLibraryStore() {
      * empty one, so the library becomes writable again.
      */
     async resetDamagedIndex(): Promise<LibraryResult> {
-      if (!loadError) return { ok: true };
-      if (!useTauriFs || !fsModule) {
-        loadError = null;
-        return { ok: true };
-      }
-      const fs = fsModule;
-      try {
-        if (await fs.exists(INDEX_FILE, { baseDir: fs.BaseDirectory.AppData })) {
-          await fs.rename(INDEX_FILE, `${LIBRARY_DIR}/index.damaged-${Date.now()}.json`, {
-            oldPathBaseDir: fs.BaseDirectory.AppData,
-            newPathBaseDir: fs.BaseDirectory.AppData,
-          });
+      return serialized(async (): Promise<LibraryResult> => {
+        if (!loadError) return { ok: true };
+        if (!useTauriFs || !fsModule) {
+          loadError = null;
+          loadErrorKind = null;
+          return { ok: true };
         }
-      } catch (e) {
-        return { ok: false, error: errorText(e) };
-      }
-      loadError = null;
-      lastGoodIndexText = null;
-      hiddenEntries = [];
-      saved = [];
-      return { ok: true };
+        const fs = fsModule;
+        // Only a damaged index may be replaced. Read it again first: if the
+        // earlier failure was passing, load it normally instead.
+        const current = await readIndexFile(fs, INDEX_FILE);
+        if (current.kind === 'ok' || loadErrorKind !== 'corrupt' || current.kind === 'ioError') {
+          initialized = false;
+          await init();
+          if (!loadError) return { ok: true };
+          if (loadErrorKind !== 'corrupt') {
+            return { ok: false, error: `The library could not be read: ${loadError}` };
+          }
+        }
+        const stamp = Date.now();
+        const renameOpts = {
+          oldPathBaseDir: fs.BaseDirectory.AppData,
+          newPathBaseDir: fs.BaseDirectory.AppData,
+        };
+        try {
+          if (await fs.exists(INDEX_FILE, { baseDir: fs.BaseDirectory.AppData })) {
+            await fs.rename(INDEX_FILE, `${LIBRARY_DIR}/index.damaged-${stamp}.json`, renameOpts);
+          }
+          // Set the old backup aside too, so the first saves of the new index
+          // cannot overwrite it.
+          if (await fs.exists(INDEX_BAK, { baseDir: fs.BaseDirectory.AppData })) {
+            await fs.rename(INDEX_BAK, `${LIBRARY_DIR}/index.bak-damaged-${stamp}.json`, renameOpts);
+          }
+        } catch (e) {
+          return { ok: false, error: errorText(e) };
+        }
+        loadError = null;
+        loadErrorKind = null;
+        lastGoodIndexText = null;
+        hiddenEntries = [];
+        saved = [];
+        return { ok: true };
+      });
     },
 
     setMaxRecent(value: number) {
@@ -571,20 +675,25 @@ export function createLibraryStore() {
         }
       }
 
-      const previous = saved;
-      saved = [entry, ...saved];
-      try {
-        await persist();
-      } catch (e) {
+      const indexed = await serialized(async (): Promise<LibraryResult> => {
+        saved = [entry, ...saved.filter((i) => i.id !== entry.id)];
+        try {
+          await persist();
+          return { ok: true };
+        } catch (e) {
+          // Undo only this save's own change; other writes stay.
+          saved = saved.filter((i) => i.id !== entry.id);
+          return { ok: false, error: errorText(e) };
+        }
+      });
+      if (!indexed.ok) {
         // The index did not change, so undo everything this save did.
-        saved = previous;
         if (audioBlob) revokeIfBlobUrl(entry.audioUrl);
         referenceBlobs.delete(item.id);
         if (fsModule && audioWritten) await removeIfPresent(fsModule, audioFileName(item.id));
         if (fsModule && referenceWritten) await removeIfPresent(fsModule, refFileName(item.id));
-        const msg = errorText(e);
-        console.error('Failed to update the library index:', msg);
-        return { ok: false, error: msg };
+        console.error('Failed to update the library index:', indexed.error);
+        return indexed;
       }
       return { ok: true };
     },
@@ -641,28 +750,35 @@ export function createLibraryStore() {
         recent = recent.filter((i) => i.id !== id);
       }
 
-      const item = saved.find((i) => i.id === id);
-      if (!item) return { ok: true };
-      if (loadError) return { ok: false, error: LIBRARY_READ_ONLY_MESSAGE };
+      return serialized(async (): Promise<LibraryResult> => {
+        const index = saved.findIndex((i) => i.id === id);
+        if (index < 0) return { ok: true };
+        if (loadError) return { ok: false, error: LIBRARY_READ_ONLY_MESSAGE };
+        const item = saved[index];
 
-      const previous = saved;
-      saved = saved.filter((i) => i.id !== id);
-      try {
-        await persist();
-      } catch (e) {
-        saved = previous;
-        return { ok: false, error: errorText(e) };
-      }
+        saved = saved.filter((i) => i.id !== id);
+        try {
+          await persist();
+        } catch (e) {
+          // Put back only this item, where it was.
+          if (!saved.some((i) => i.id === id)) {
+            const restored = [...saved];
+            restored.splice(Math.min(index, restored.length), 0, item);
+            saved = restored;
+          }
+          return { ok: false, error: errorText(e) };
+        }
 
-      // The index no longer refers to the files, so removing them now cannot
-      // leave an entry pointing at nothing. A failed removal only orphans a file.
-      revokeIfBlobUrl(item.audioUrl);
-      referenceBlobs.delete(id);
-      if (useTauriFs && fsModule) {
-        await removeIfPresent(fsModule, audioFileName(id));
-        await removeIfPresent(fsModule, refFileName(id));
-      }
-      return { ok: true };
+        // The index no longer refers to the files, so removing them now cannot
+        // leave an entry pointing at nothing. A failed removal only orphans a file.
+        revokeIfBlobUrl(item.audioUrl);
+        referenceBlobs.delete(id);
+        if (useTauriFs && fsModule) {
+          await removeIfPresent(fsModule, audioFileName(id));
+          await removeIfPresent(fsModule, refFileName(id));
+        }
+        return { ok: true };
+      });
     },
 
     /** Update an item in Recent or in the saved library (e.g. rename). */
@@ -671,18 +787,25 @@ export function createLibraryStore() {
       const { id: _id, audioUrl: _url, ...safe } = updates;
       recent = recent.map((i) => (i.id === id ? { ...i, ...safe } : i));
 
-      if (!saved.some((i) => i.id === id)) return { ok: true };
-      if (loadError) return { ok: false, error: LIBRARY_READ_ONLY_MESSAGE };
+      return serialized(async (): Promise<LibraryResult> => {
+        const before = saved.find((i) => i.id === id);
+        if (!before) return { ok: true };
+        if (loadError) return { ok: false, error: LIBRARY_READ_ONLY_MESSAGE };
 
-      const previous = saved;
-      saved = saved.map((i) => (i.id === id ? { ...i, ...safe } : i));
-      try {
-        await persist();
-      } catch (e) {
-        saved = previous;
-        return { ok: false, error: errorText(e) };
-      }
-      return { ok: true };
+        saved = saved.map((i) => (i.id === id ? { ...i, ...safe } : i));
+        try {
+          await persist();
+        } catch (e) {
+          // Restore only the fields this update changed.
+          const undo: Partial<LibraryItem> = {};
+          for (const key of Object.keys(safe) as (keyof typeof safe)[]) {
+            (undo as Record<string, unknown>)[key] = before[key];
+          }
+          saved = saved.map((i) => (i.id === id ? { ...i, ...undo } : i));
+          return { ok: false, error: errorText(e) };
+        }
+        return { ok: true };
+      });
     },
 
     clearRecent() {
@@ -691,32 +814,36 @@ export function createLibraryStore() {
     },
 
     async clearAll() {
-      for (const item of [...recent, ...saved]) {
-        revokeIfBlobUrl(item.audioUrl);
-      }
-      recentBlobs.clear();
-
-      if (useTauriFs && fsModule && !loadError) {
-        const fs = fsModule;
-        for (const item of [...saved, ...hiddenEntries]) {
-          await removeIfPresent(fs, audioFileName(item.id));
-          await removeIfPresent(fs, refFileName(item.id));
-        }
-        hiddenEntries = [];
-        saved = [];
-        await persist();
-      }
-      referenceBlobs.clear();
-
-      recent = [];
-      saved = [];
-
-      const storage = getStorage();
-      if (storage) {
-        storage.removeItem(STORAGE_KEY);
-      }
+      await serialized(() => clearAllNow());
     },
   };
+
+  async function clearAllNow() {
+    for (const item of [...recent, ...saved]) {
+      revokeIfBlobUrl(item.audioUrl);
+    }
+    recentBlobs.clear();
+
+    if (useTauriFs && fsModule && !loadError) {
+      const fs = fsModule;
+      for (const item of [...saved, ...hiddenEntries]) {
+        await removeIfPresent(fs, audioFileName(item.id));
+        await removeIfPresent(fs, refFileName(item.id));
+      }
+      hiddenEntries = [];
+      saved = [];
+      await persist();
+    }
+    referenceBlobs.clear();
+
+    recent = [];
+    saved = [];
+
+    const storage = getStorage();
+    if (storage) {
+      storage.removeItem(STORAGE_KEY);
+    }
+  }
 }
 
 export const libraryStore = createLibraryStore();

@@ -836,3 +836,263 @@ describe('libraryStore recent entries own their audio', () => {
     expect(await libraryStore.getAudioBlob('r')).toBe(blob);
   });
 });
+
+describe('libraryStore write serialization and read failures', () => {
+  beforeEach(() => {
+    tauriAvailable = true;
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    mockFs = {};
+    createdUrls.length = 0;
+    revokedUrls.length = 0;
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    tauriAvailable = false;
+    fsMock.exists.mockImplementation(async (path: string) => path in mockFs);
+    fsMock.readTextFile.mockImplementation(async (path: string) => {
+      if (path in mockFs) return mockFs[path] as string;
+      throw new Error(`File not found: ${path}`);
+    });
+    fsMock.writeTextFile.mockImplementation(async (path: string, content: string) => {
+      mockFs[path] = content;
+    });
+    fsMock.rename.mockImplementation(async (from: string, to: string) => {
+      if (!(from in mockFs)) throw new Error(`File not found: ${from}`);
+      mockFs[to] = mockFs[from];
+      delete mockFs[from];
+    });
+  });
+
+  const ids = (text: unknown) => JSON.parse(text as string).map((e: { id: string }) => e.id);
+
+  // FE-1
+  it('overlapping saves both succeed and both stay in memory and on disk', async () => {
+    const store = await openStore();
+    // Delay the first rename, as a slow Tauri IPC round trip would.
+    const realRename = fsMock.rename.getMockImplementation()!;
+    fsMock.rename.mockImplementationOnce(async (from: string, to: string) => {
+      await new Promise((r) => setTimeout(r, 20));
+      return realRename(from, to);
+    });
+
+    const [ra, rb] = await Promise.all([
+      store.saveToLibrary(makeItem({ id: 'a' }), makeBlob()),
+      store.saveToLibrary(makeItem({ id: 'b' }), makeBlob()),
+    ]);
+
+    expect(ra).toEqual({ ok: true });
+    expect(rb).toEqual({ ok: true });
+    expect(store.saved.map((i) => i.id)).toEqual(['b', 'a']);
+    expect(ids(mockFs[INDEX])).toEqual(['b', 'a']);
+    expect('library/a.wav' in mockFs).toBe(true);
+    expect('library/b.wav' in mockFs).toBe(true);
+  });
+
+  it('a failed save rolls back only itself, not a concurrent save', async () => {
+    const store = await openStore();
+    let calls = 0;
+    const realWrite = fsMock.writeTextFile.getMockImplementation()!;
+    fsMock.writeTextFile.mockImplementation(async (path: string, content: string) => {
+      if (path === 'library/index.json.tmp' && calls++ === 0) throw new Error('ENOSPC');
+      return realWrite(path, content);
+    });
+
+    const [ra, rb] = await Promise.all([
+      store.saveToLibrary(makeItem({ id: 'a' }), makeBlob()),
+      store.saveToLibrary(makeItem({ id: 'b' }), makeBlob()),
+    ]);
+
+    expect(ra.ok).toBe(false);
+    expect(rb).toEqual({ ok: true });
+    expect(store.saved.map((i) => i.id)).toEqual(['b']);
+    expect(ids(mockFs[INDEX])).toEqual(['b']);
+    expect('library/a.wav' in mockFs).toBe(false);
+  });
+
+  it('overlapping rename and delete leave a consistent index', async () => {
+    seedDisk([storedEntry('x', { name: 'Old' }), storedEntry('y')]);
+    const store = await openStore();
+
+    const [r1, r2, r3] = await Promise.all([
+      store.updateItem('x', { name: 'New' }),
+      store.updateItem('x', { name: 'New' }),
+      store.removeFromLibrary('y'),
+    ]);
+
+    expect([r1.ok, r2.ok, r3.ok]).toEqual([true, true, true]);
+    const onDisk = JSON.parse(mockFs[INDEX] as string);
+    expect(onDisk.map((e: { id: string }) => e.id)).toEqual(['x']);
+    expect(onDisk[0].name).toBe('New');
+    expect(store.saved.map((i) => i.name)).toEqual(['New']);
+  });
+
+  it('a failed delete puts the item back where it was', async () => {
+    seedDisk([storedEntry('a'), storedEntry('b'), storedEntry('c')]);
+    const store = await openStore();
+    fsMock.rename.mockImplementation(async () => {
+      throw new Error('EACCES');
+    });
+
+    const result = await store.removeFromLibrary('b');
+
+    expect(result.ok).toBe(false);
+    expect(store.saved.map((i) => i.id)).toEqual(['a', 'b', 'c']);
+    expect('library/b.wav' in mockFs).toBe(true);
+  });
+
+  // FE-3
+  it('a read error on a healthy index.json does not fall back to the older backup', async () => {
+    seedDisk([storedEntry('newest'), storedEntry('older')]);
+    mockFs[BAK] = JSON.stringify([storedEntry('older')]);
+    fsMock.readTextFile.mockImplementation(async (path: string) => {
+      if (path === INDEX) throw new Error('EBUSY: resource busy or locked');
+      if (path in mockFs) return mockFs[path] as string;
+      throw new Error(`File not found: ${path}`);
+    });
+
+    const store = await openStore();
+
+    expect(store.loadError).toContain('EBUSY');
+    expect(store.loadErrorKind).toBe('io');
+    expect(store.restoredFromBackup).toBe(false);
+    const result = await store.saveToLibrary(makeItem({ id: 'c' }), makeBlob());
+    expect(result).toEqual({ ok: false, error: LIBRARY_READ_ONLY_MESSAGE });
+    // The newest index was neither overwritten nor set aside.
+    expect(ids(mockFs[INDEX])).toEqual(['newest', 'older']);
+    expect(Object.keys(mockFs).some((k) => k.includes('damaged'))).toBe(false);
+  });
+
+  it('a read error that clears on the retry loads the index normally', async () => {
+    seedDisk([storedEntry('a')]);
+    fsMock.readTextFile.mockImplementationOnce(async () => {
+      throw new Error('EBUSY');
+    });
+
+    const store = await openStore();
+
+    expect(store.loadError).toBeNull();
+    expect(store.saved.map((i) => i.id)).toEqual(['a']);
+  });
+
+  it('a damaged index that cannot be copied aside keeps the library read-only', async () => {
+    mockFs[INDEX] = 'garbage';
+    mockFs[BAK] = JSON.stringify([storedEntry('a')]);
+    mockFs['library/a.wav'] = new Uint8Array([1]);
+    fsMock.writeTextFile.mockImplementation(async (path: string) => {
+      throw new Error(`EACCES: ${path}`);
+    });
+
+    const store = await openStore();
+
+    expect(store.loadError).not.toBeNull();
+    expect((await store.saveToLibrary(makeItem({ id: 'n' }), makeBlob())).ok).toBe(false);
+    expect(mockFs[INDEX]).toBe('garbage');
+  });
+
+  it('a damaged index is copied aside before the backup is used', async () => {
+    mockFs[INDEX] = 'garbage';
+    mockFs[BAK] = JSON.stringify([storedEntry('a')]);
+    mockFs['library/a.wav'] = new Uint8Array([1]);
+
+    const store = await openStore();
+
+    expect(store.restoredFromBackup).toBe(true);
+    const copy = Object.keys(mockFs).find((k) => k.startsWith('library/index.damaged-'));
+    expect(copy && mockFs[copy]).toBe('garbage');
+  });
+
+  // FE-4
+  it('classifies a damaged index as corrupt and a failed read as io', async () => {
+    mockFs[INDEX] = 'not json';
+    const corrupt = await openStore();
+    expect(corrupt.loadErrorKind).toBe('corrupt');
+
+    mockFs = {};
+    seedDisk([storedEntry('a')]);
+    fsMock.exists.mockImplementation(async (path: string) => {
+      if (path === 'library') throw new Error('EIO');
+      return path in mockFs;
+    });
+    const io = await openStore();
+    expect(io.loadErrorKind).toBe('io');
+  });
+
+  it('resetDamagedIndex reloads instead of resetting when the index is readable now', async () => {
+    seedDisk([storedEntry('a'), storedEntry('b')]);
+    let failing = true;
+    fsMock.exists.mockImplementation(async (path: string) => {
+      if (failing && path === 'library') throw new Error('EIO');
+      return path in mockFs;
+    });
+    const store = await openStore();
+    expect(store.loadErrorKind).toBe('io');
+
+    failing = false;
+    expect(await store.resetDamagedIndex()).toEqual({ ok: true });
+
+    expect(store.loadError).toBeNull();
+    expect(store.saved.map((i) => i.id)).toEqual(['a', 'b']);
+    expect(ids(mockFs[INDEX])).toEqual(['a', 'b']);
+    expect(Object.keys(mockFs).some((k) => k.includes('damaged'))).toBe(false);
+  });
+
+  it('reload (Try again) recovers from a passing read error', async () => {
+    seedDisk([storedEntry('a')]);
+    let failing = true;
+    fsMock.exists.mockImplementation(async (path: string) => {
+      if (failing && path === 'library') throw new Error('EIO');
+      return path in mockFs;
+    });
+    const store = await openStore();
+    expect(store.loadError).not.toBeNull();
+
+    failing = false;
+    await store.reload();
+
+    expect(store.loadError).toBeNull();
+    expect(store.loadErrorKind).toBeNull();
+    expect(store.saved.map((i) => i.id)).toEqual(['a']);
+  });
+
+  it('resetDamagedIndex also sets the old backup aside', async () => {
+    mockFs[INDEX] = 'not json';
+    mockFs[BAK] = 'also not json';
+    const store = await openStore();
+    expect(store.loadErrorKind).toBe('corrupt');
+
+    expect(await store.resetDamagedIndex()).toEqual({ ok: true });
+    await store.saveToLibrary(makeItem({ id: 'n1' }), makeBlob());
+    await store.saveToLibrary(makeItem({ id: 'n2' }), makeBlob());
+
+    const bakCopy = Object.keys(mockFs).find((k) => k.startsWith('library/index.bak-damaged-'));
+    expect(bakCopy && mockFs[bakCopy]).toBe('also not json');
+  });
+
+  // FE-5
+  it('an unknown answer about the reference file keeps hasReferenceAudio', async () => {
+    seedDisk([storedEntry('v', { metadata: { hasReferenceAudio: true } }), storedEntry('w')]);
+    mockFs['library/v.ref.wav'] = new Uint8Array([1]);
+    let failing = true;
+    fsMock.exists.mockImplementation(async (path: string) => {
+      if (failing && path === 'library/v.ref.wav') throw new Error('IPC hiccup');
+      return path in mockFs;
+    });
+
+    const store = await openStore();
+    failing = false;
+    expect(store.saved.find((i) => i.id === 'v')?.metadata?.hasReferenceAudio).toBe(true);
+
+    // An unrelated write must not drop the flag from the index.
+    await store.removeFromLibrary('w');
+    const onDisk = JSON.parse(mockFs[INDEX] as string);
+    expect(onDisk[0].metadata.hasReferenceAudio).toBe(true);
+  });
+
+  it('a reference file that is definitely missing still clears the flag', async () => {
+    seedDisk([storedEntry('v', { metadata: { hasReferenceAudio: true } })]);
+    const store = await openStore();
+    expect(store.saved[0].metadata?.hasReferenceAudio).toBeUndefined();
+  });
+});
