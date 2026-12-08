@@ -335,6 +335,11 @@ function createBatchStore() {
   }
 
   async function startBatch(request: BatchRequest) {
+    // One batch at a time. A second Start (a double-click while the reference
+    // audio was being encoded) used to get a 409, and its cleanup then stopped
+    // the first batch's progress poll and stall watchdog and unlocked the UI
+    // while the first batch was still generating.
+    if (state.isProcessing) return;
     if (state.files.length === 0) {
       state.error = "Add at least one text file to start batch processing.";
       return;
@@ -352,6 +357,7 @@ function createBatchStore() {
     };
 
     startPolling();
+    const ownTimer = progressTimer;
     try {
       const zipBlob = await ttsClient.generateBatch(request);
       state.zipBlob = zipBlob;
@@ -387,7 +393,8 @@ function createBatchStore() {
         state.progress = { ...state.progress, status: "error" };
       }
     } finally {
-      stopPolling();
+      // Only stop the timer this run started.
+      if (progressTimer === ownTimer) stopPolling();
       state.isProcessing = false;
     }
   }

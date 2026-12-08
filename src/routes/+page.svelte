@@ -11,6 +11,8 @@
   import { libraryStore } from "$lib/stores/libraryStore.svelte";
   import { batchStore, buildBatchItems } from "$lib/stores/batchStore.svelte";
   import { ttsClient, resolveTtsPort, PRESET_SPEAKERS, type BatchRequest, type Speaker, type SystemInfo } from "$lib/api/ttsClient";
+  import { SidecarVerification } from "$lib/api/sidecarVerification";
+  import { isTauri } from "$lib/utils/tauri";
 
   // Layout components
   import Header from "$lib/components/layout/Header.svelte";
@@ -53,6 +55,13 @@
   let unlistenStartup: (() => void) | null = null;
   let unlistenLog: (() => void) | null = null;
   let unlistenExit: (() => void) | null = null;
+  /**
+   * Inside Tauri: whether the shell has verified that the listener on the port
+   * is our own sidecar. Until it has, /health answering is not "ready" and the
+   * access token is not sent. Null outside Tauri (browser dev), where the old
+   * behaviour stays.
+   */
+  let sidecarVerification: SidecarVerification | null = null;
   /**
    * True once the engine has answered for the first time. From then on the
    * main window stays up: a later crash shows a banner, not the loading screen.
@@ -259,10 +268,22 @@
   });
 
   let libraryResetError = $state<string | null>(null);
+  let libraryRetrying = $state(false);
   async function handleResetDamagedLibrary() {
     libraryResetError = null;
     const result = await libraryStore.resetDamagedIndex();
     if (!result.ok) libraryResetError = result.error;
+  }
+
+  async function handleRetryLibrary() {
+    if (libraryRetrying) return;
+    libraryRetrying = true;
+    libraryResetError = null;
+    try {
+      await libraryStore.reload();
+    } finally {
+      libraryRetrying = false;
+    }
   }
 
   // The ONE place that auto-loads a model: once the engine is up and the
@@ -324,6 +345,11 @@
       unlistenStartup = unlisten;
     });
 
+    if (isTauri()) {
+      sidecarVerification = new SidecarVerification((cmd) => invoke(cmd), listen);
+      void sidecarVerification.subscribe();
+    }
+
     listen<{ code: number | null; during_startup: boolean; message?: string }>("sidecar-exited", (event) => {
       handleEngineExited(event.payload);
     }).then((unlisten) => {
@@ -344,6 +370,7 @@
     if (unlistenStartup) unlistenStartup();
     if (unlistenLog) unlistenLog();
     if (unlistenExit) unlistenExit();
+    sidecarVerification?.dispose();
     if (elapsedInterval) clearInterval(elapsedInterval);
   });
 
@@ -351,8 +378,10 @@
     stopHealthPoll();
     try {
       if (!startupDone) {
-        appStore.setStartupPhase("initializing", "Starting Python environment...");
+        appStore.resetStartup("Starting Python environment...");
       }
+      // A new sidecar is about to start: not verified until the shell says so.
+      sidecarVerification?.reset();
       const accessToken = await invoke<string>("get_tts_access_token");
       ttsClient.setAccessToken(accessToken);
       await invoke("start_tts_server");
@@ -387,6 +416,9 @@
       if (healthPollInFlight) return;
       healthPollInFlight = true;
       try {
+        // Inside Tauri nothing on the port is trusted until the shell has
+        // verified it is our own child. check() subscribes first, then asks.
+        if (sidecarVerification && !(await sidecarVerification.check())) return;
         if (!startupDone && startupStatusAvailable) {
           await showServerStartupPhase();
         }
@@ -447,6 +479,7 @@
     const reason = typeof payload?.message === "string" && payload.message ? payload.message : null;
     console.error(`[engine] stopped unexpectedly (exit code ${code ?? "none"})${reason ? `: ${reason}` : ""}`);
     stopHealthPoll();
+    sidecarVerification?.reset();
     ttsStore.markServerDisconnected();
     if (!startupDone) {
       // Still on the loading screen: report it there, with its Retry button.
@@ -470,7 +503,7 @@
   }
 
   function handleRetry() {
-    appStore.setStartupPhase("initializing", "Retrying...");
+    appStore.resetStartup("Retrying...");
     startServer();
   }
 
@@ -535,8 +568,13 @@
     }, 3000);
   }
 
+  /** A save is in flight; Cmd+S again must not start a second one. */
+  let isSaving = false;
+
   async function handleSave() {
+    if (isSaving) return;
     if (ttsState.audioBlob && ttsState.audioUrl) {
+      isSaving = true;
       try {
         // Voice Clone saves carry their reference recording so the voice can be
         // reused. Use ttsState.referenceAudio — it is the WAV-converted File;
@@ -561,6 +599,8 @@
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         showSaveNotification(`Save failed: ${msg}`, 'error');
+      } finally {
+        isSaving = false;
       }
     } else {
       showSaveNotification('No audio to save — generate first', 'error');
@@ -582,12 +622,14 @@
 
   async function commitRename() {
     if (!renameTarget) return;
-    const name = renameTarget.name.trim();
+    // Close the dialog before the write, so a second Enter is a no-op.
+    const { id, name: rawName } = renameTarget;
+    renameTarget = null;
+    const name = rawName.trim();
     if (name) {
-      const result = await libraryStore.updateItem(renameTarget.id, { name });
+      const result = await libraryStore.updateItem(id, { name });
       if (!result.ok) showSaveNotification(`Rename failed: ${result.error}`, 'error');
     }
-    renameTarget = null;
   }
 
   /** Every user-initiated model load goes through here. */
@@ -893,7 +935,24 @@
     return btoa(binary);
   }
 
+  /**
+   * Set from the first click until startBatch has taken over (it sets
+   * isProcessing), so a double-click during the reference-audio encoding
+   * cannot start a second batch.
+   */
+  let batchStarting = $state(false);
+
   async function handleStartBatch() {
+    if (batchStarting || batchState.isProcessing) return;
+    batchStarting = true;
+    try {
+      await prepareAndStartBatch();
+    } finally {
+      batchStarting = false;
+    }
+  }
+
+  async function prepareAndStartBatch() {
     batchStore.setError(null);
 
     if (!modelSupportsMode(ttsState.modelId, ttsState.mode)) {
@@ -1074,16 +1133,33 @@
     <div class="px-4 py-2 bg-[var(--color-error)]/10 border-b border-[var(--color-error)]/30" role="alert">
       <div class="flex items-center justify-between gap-4 max-w-4xl mx-auto">
         <span class="text-sm text-[var(--color-error)]">
-          Your voice library could not be opened, so it is read-only and nothing in it was changed.
+          {#if libraryStore.loadErrorKind === 'corrupt'}
+            Your voice library index is damaged, so the library is read-only and nothing in it was changed.
+          {:else}
+            Your voice library could not be read just now, so it is read-only and nothing in it was changed.
+          {/if}
           {libraryResetError ? `(${libraryResetError})` : ''}
         </span>
-        <button
-          onclick={handleResetDamagedLibrary}
-          class="shrink-0 text-xs text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] underline"
-          title="The unreadable index file is renamed and kept in the library folder; audio files are not touched."
-        >
-          Start a new library index
-        </button>
+        <div class="flex shrink-0 items-center gap-3">
+          <button
+            onclick={handleRetryLibrary}
+            disabled={libraryRetrying}
+            data-testid="library-retry"
+            class="text-xs text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] underline disabled:opacity-50"
+          >
+            Try again
+          </button>
+          {#if libraryStore.loadErrorKind === 'corrupt'}
+            <button
+              onclick={handleResetDamagedLibrary}
+              data-testid="library-reset-index"
+              class="text-xs text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] underline"
+              title="The unreadable index file is renamed and kept in the library folder; audio files are not touched."
+            >
+              Start a new library index
+            </button>
+          {/if}
+        </div>
       </div>
     </div>
   {:else if libraryStore.restoredFromBackup}
@@ -1248,6 +1324,7 @@
           <BatchPanel
             files={batchState.files}
             isProcessing={batchState.isProcessing}
+            starting={batchStarting}
             progress={batchState.progress}
             resultsCount={batchState.results.length}
             error={batchState.error}

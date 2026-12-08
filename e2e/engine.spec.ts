@@ -184,6 +184,53 @@ test.describe('Engine stopped after startup', () => {
   });
 });
 
+test.describe('Sidecar verification (known-ready)', () => {
+  test('a server answering on the port is not ready, and gets no token, until the shell verifies it', async ({ page }) => {
+    await setupMocks(page, { ...defaultMockState }, { sidecarVerified: false, accessToken: 'secret-token' });
+    await seedSettings(page);
+    const requests: Array<{ url: string; key: string | null }> = [];
+    page.on('request', async (request) => {
+      if (!request.url().includes('127.0.0.1:8765')) return;
+      requests.push({ url: request.url(), key: (await request.allHeaders())['x-api-key'] ?? null });
+    });
+    await page.goto('/');
+    await expect.poll(async () => (await invokedCommands(page)).includes('start_tts_server')).toBe(true);
+
+    // /health would answer 200, but the shell has not verified the listener.
+    await page.waitForTimeout(2000);
+    await expect(page.locator('nav')).toBeHidden();
+    expect(requests.filter((r) => r.key !== null)).toEqual([]);
+    expect(requests.filter((r) => r.url.includes('/model-status'))).toEqual([]);
+    // It keeps asking the shell rather than trusting the port.
+    expect((await invokedCommands(page)).filter((c) => c === 'is_tts_server_verified').length).toBeGreaterThan(1);
+
+    await emitTauriEvent(page, 'sidecar-ready', { port: 8765 });
+
+    await expect(page.locator('nav')).toBeVisible({ timeout: 10000 });
+    await expect.poll(() => requests.some((r) => r.key === 'secret-token')).toBe(true);
+  });
+
+  test('a verification that happened before the page listened is still seen', async ({ page }) => {
+    await setupMocks(page, { ...defaultMockState }, { sidecarVerified: false });
+    await seedSettings(page);
+    // The shell verified the listener before the page subscribed: no event
+    // will arrive, but the command answers true.
+    await page.addInitScript(() => {
+      const internals = (window as any).__TAURI_INTERNALS__;
+      const original = internals.invoke;
+      internals.invoke = async (cmd: string, ...rest: unknown[]) => {
+        if (cmd === 'is_tts_server_verified') {
+          (window as any).__TAURI_INVOKE_LOG__.push(cmd);
+          return true;
+        }
+        return original(cmd, ...rest);
+      };
+    });
+
+    await openApp(page);
+  });
+});
+
 test.describe('Model lock while work runs', () => {
   test('the model menu is disabled while a batch runs', async ({ page }) => {
     await setupMocks(page, { ...defaultMockState });

@@ -5,6 +5,8 @@
   interface Props {
     files: BatchFile[];
     isProcessing: boolean;
+    /** A batch is being prepared (e.g. the reference audio is being encoded). */
+    starting?: boolean;
     progress: BatchProgress;
     resultsCount: number;
     error?: string | null;
@@ -22,6 +24,7 @@
   let {
     files = [],
     isProcessing = false,
+    starting = false,
     progress,
     resultsCount = 0,
     error = null,
@@ -200,7 +203,7 @@
     <button
       class="px-4 py-2 rounded-lg bg-[var(--color-accent)] text-[var(--color-on-accent)] text-sm font-medium hover:bg-[var(--color-accent-hover)] disabled:opacity-50 disabled:cursor-not-allowed"
       onclick={onStart}
-      disabled={isProcessing || files.length === 0}
+      disabled={isProcessing || starting || files.length === 0}
     >
       Process All
     </button>

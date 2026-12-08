@@ -4,6 +4,8 @@
 
 export type StartupPhase =
   | "initializing"
+  // A repair or rebuild removing the old runtime (models are kept).
+  | "setup-cleaning"
   | "setup-detecting-hardware"
   | "setup-checking-disk"
   | "setup-copying-source"
@@ -11,6 +13,8 @@ export type StartupPhase =
   | "setup-creating-venv"
   | "setup-installing-deps"
   | "setup-verifying"
+  // Swapping the new runtime into place and writing the setup marker.
+  | "setup-finishing"
   | "setup-complete"
   | "starting-server"
   | "checking-models"
@@ -59,15 +63,19 @@ export interface AppState {
 // Progress percentages for each phase.
 // On first run, setup phases occupy 0–70%, server phases 70–100%.
 // On subsequent runs, setup phases are skipped entirely.
+// Every phase string the shell (setup.rs, lib.rs) and the server emit must be
+// listed here; appStore.test.ts checks setup.rs and lib.rs against this table.
 const PHASE_PROGRESS: Record<StartupPhase, [number, number]> = {
   initializing: [0, 2],
+  "setup-cleaning": [2, 3],
   "setup-detecting-hardware": [2, 5],
   "setup-checking-disk": [5, 6],
   "setup-copying-source": [6, 8],
   "setup-installing-python": [8, 18],
   "setup-creating-venv": [18, 22],
   "setup-installing-deps": [22, 65],
-  "setup-verifying": [65, 68],
+  "setup-verifying": [65, 67],
+  "setup-finishing": [67, 68],
   "setup-complete": [68, 70],
   "starting-server": [70, 78],
   "checking-models": [78, 82],
@@ -80,6 +88,7 @@ const PHASE_PROGRESS: Record<StartupPhase, [number, number]> = {
 
 const PHASE_MESSAGES: Record<StartupPhase, string> = {
   initializing: "Starting Python environment...",
+  "setup-cleaning": "Removing the old Python runtime (downloaded models are kept)...",
   "setup-detecting-hardware": "Detecting hardware (GPU/CPU)...",
   "setup-checking-disk": "Checking available disk space...",
   "setup-copying-source": "Copying Python source files...",
@@ -87,6 +96,7 @@ const PHASE_MESSAGES: Record<StartupPhase, string> = {
   "setup-creating-venv": "Creating virtual environment...",
   "setup-installing-deps": "Installing dependencies (this may take a few minutes)...",
   "setup-verifying": "Verifying Python environment...",
+  "setup-finishing": "Finishing setup...",
   "setup-complete": "Setup complete!",
   "starting-server": "Starting TTS server...",
   "checking-models": "Checking model cache...",
@@ -97,9 +107,17 @@ const PHASE_MESSAGES: Record<StartupPhase, string> = {
   error: "An error occurred",
 };
 
-/** Progress range for a phase. Unknown phases (a newer server) must not throw. */
-function phaseRange(phase: string): [number, number] {
-  return PHASE_PROGRESS[phase as StartupPhase] ?? [0, 100];
+/** True for a phase this UI has a progress range for. */
+export function isKnownStartupPhase(phase: string): phase is StartupPhase {
+  return Object.prototype.hasOwnProperty.call(PHASE_PROGRESS, phase);
+}
+
+/**
+ * Progress range for a phase, or null for one this UI does not know (a newer
+ * shell or server). Unknown phases must not throw, and must not move the bar.
+ */
+function phaseRange(phase: string): [number, number] | null {
+  return isKnownStartupPhase(phase) ? PHASE_PROGRESS[phase] : null;
 }
 
 function createAppStore() {
@@ -124,27 +142,54 @@ function createAppStore() {
     theme: "system",
   });
 
+  /**
+   * The bar never moves backwards during startup. Phases arrive from three
+   * sources (setup.rs, lib.rs and the server's /startup-status) whose progress
+   * numbers mean different things, so a later phase can map below an earlier
+   * one ("setup-complete" after "setup-finishing", lib.rs's "starting-server"
+   * after setup's). Only an error, or resetStartup(), lowers it.
+   */
+  function progressFloor(): number {
+    return state.startup.phase === "error" ? 0 : state.startup.progress;
+  }
+
   function setStartupPhase(phase: StartupPhase, customMessage?: string) {
     // The phase comes from the server or the shell as a plain string. Indexing
     // the table with one it did not know used to throw, which silently killed
     // the startup poll ("downloading-model" did exactly that).
-    const [minProgress] = phaseRange(phase);
+    const range = phaseRange(phase);
+    const progress =
+      phase === "error" ? 0 : Math.max(range ? range[0] : 0, progressFloor());
     state.startup = {
       phase,
       message: customMessage ?? PHASE_MESSAGES[phase] ?? "",
-      progress: minProgress,
+      progress,
     };
   }
 
   function setStartupProgress(progress: number, message?: string) {
-    const [minProgress, maxProgress] = phaseRange(state.startup.phase);
-    // Map progress (0-100) to the phase's progress range
-    const phaseProgress = minProgress + (progress / 100) * (maxProgress - minProgress);
+    const range = phaseRange(state.startup.phase);
+    let next = state.startup.progress;
+    if (range && state.startup.phase !== "error") {
+      const [minProgress, maxProgress] = range;
+      // Map progress (0-100) to the phase's progress range
+      const phaseProgress = minProgress + (progress / 100) * (maxProgress - minProgress);
+      next = Math.max(state.startup.progress, Math.min(phaseProgress, maxProgress));
+    }
 
     state.startup = {
       ...state.startup,
-      progress: Math.min(phaseProgress, maxProgress),
+      progress: next,
       ...(message && { message }),
+    };
+  }
+
+  /** Start the startup sequence over (first start, Retry): the bar goes back to 0. */
+  function resetStartup(message?: string) {
+    state.startup = {
+      phase: "initializing",
+      message: message ?? PHASE_MESSAGES.initializing,
+      progress: 0,
     };
   }
 
@@ -214,6 +259,7 @@ function createAppStore() {
     },
     setStartupPhase,
     setStartupProgress,
+    resetStartup,
     setStartupError,
     updateDownloadProgress,
     resetDownload,
