@@ -414,6 +414,26 @@ def _is_out_of_memory(exc: BaseException) -> bool:
     return "out of memory" in str(exc).lower()
 
 
+def log_failure(what: str, exc: BaseException) -> None:
+    """Log a failure with its stack but, in release, without the exception text.
+
+    Exception messages can quote user input (a tokenizer or language error
+    repeating the text), and /logs and the Debug console must never show user
+    content. The frames (file, line, code) are kept for debugging; dev builds
+    also keep the message.
+    """
+    import traceback
+
+    if _is_dev:
+        logger.error("%s failed", what, exc_info=(type(exc), exc, exc.__traceback__))
+        return
+    frames = "".join(traceback.format_tb(exc.__traceback__)).rstrip()
+    cause = exc.__cause__ or exc.__context__
+    chain = f" (caused by {type(cause).__name__})" if cause is not None else ""
+    logger.error("%s failed: %s%s\nTraceback (most recent call last):\n%s",
+                 what, type(exc).__name__, chain, frames)
+
+
 def _first_line(message: str, limit: int = 200) -> str:
     lines = str(message).strip().splitlines()
     return (lines[0] if lines else "").strip()[:limit]
@@ -448,7 +468,7 @@ def _map_error(exc: BaseException, what: str) -> HTTPException:
         # language); qwen_tts messages are multi-line, keep the first line.
         logger.warning("%s rejected: %s", what, type(exc).__name__)
         return HTTPException(status_code=400, detail=_first_line(str(exc)) or "Invalid request")
-    logger.error("%s failed", what, exc_info=(type(exc), exc, exc.__traceback__))
+    log_failure(what, exc)
     return HTTPException(status_code=500, detail=INTERNAL_ERROR_DETAIL)
 
 
@@ -759,30 +779,33 @@ class BodySizeLimitMiddleware:
 
         received = 0
         response_started = False
-
-        class _TooLarge(Exception):
-            pass
+        rejected = False
 
         async def limited_receive():
-            nonlocal received
+            # FastAPI turns exceptions raised while reading the body into a
+            # 400, so answer 413 here and tell the app the client went away.
+            nonlocal received, rejected
+            if rejected:
+                return {"type": "http.disconnect"}
             message = await receive()
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
                 if received > limit:
-                    raise _TooLarge()
+                    rejected = True
+                    if not response_started:
+                        await self._reject(send, limit)
+                    return {"type": "http.disconnect"}
             return message
 
         async def tracking_send(message):
             nonlocal response_started
+            if rejected:
+                return  # the 413 has been sent; drop the app's own response
             if message["type"] == "http.response.start":
                 response_started = True
             await send(message)
 
-        try:
-            await self.app(scope, limited_receive, tracking_send)
-        except _TooLarge:
-            if not response_started:
-                await self._reject(send, limit)
+        await self.app(scope, limited_receive, tracking_send)
 
     @staticmethod
     async def _reject(send, limit: int) -> None:
