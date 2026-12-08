@@ -10,7 +10,6 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from tests.helpers import assert_ok, clean_env, run_python
 
 SENTINEL = "ZZQ-PRIVATE-SENTINEL-7781"
 
@@ -62,23 +61,33 @@ def test_wrong_and_right_api_key():
 # Bind host (contract C1)
 # ---------------------------------------------------------------------------
 
-_HOST_PROBE = (
-    "import tts_server.main as m; print(m.resolve_bind_host())"
-)
-
-
-@pytest.mark.parametrize("extra,expected", [
-    ({"TTS_HOST": "0.0.0.0"}, "127.0.0.1"),
-    ({"TTS_SERVER_HOST": "0.0.0.0"}, "127.0.0.1"),
-    ({"TTS_SERVER_DEV": "1", "TTS_HOST": "0.0.0.0"}, "0.0.0.0"),
-    ({"TTS_SERVER_DEV": "true", "TTS_SERVER_HOST": "192.168.1.5"}, "192.168.1.5"),
-    ({"TTS_SERVER_DEV": "1"}, "127.0.0.1"),
+@pytest.mark.parametrize("dev,extra,expected", [
+    (False, {"TTS_HOST": "0.0.0.0"}, "127.0.0.1"),
+    (False, {"TTS_SERVER_HOST": "0.0.0.0"}, "127.0.0.1"),
+    (True, {"TTS_HOST": "0.0.0.0"}, "0.0.0.0"),
+    (True, {"TTS_SERVER_HOST": "192.168.1.5"}, "192.168.1.5"),
+    (True, {}, "127.0.0.1"),
 ])
-def test_bind_host_is_loopback_unless_dev(extra, expected):
-    env = clean_env(TTS_ACCESS_TOKEN="t", **extra)
-    # main imports torch; the child uses the real venv libraries.
-    out = assert_ok(run_python(_HOST_PROBE, env=env))
-    assert out.strip().splitlines()[-1] == expected
+def test_bind_host_is_loopback_unless_dev(monkeypatch, dev, extra, expected):
+    from tts_server import main
+
+    for name in ("TTS_HOST", "TTS_SERVER_HOST"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in extra.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(main, "_is_dev", dev)
+    assert main.resolve_bind_host() == expected
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("1", True), ("true", True), ("TRUE", True), ("yes", True),
+    ("", False), ("0", False), ("false", False), ("no", False),
+])
+def test_dev_flag_parsing(monkeypatch, value, expected):
+    from tts_server import main
+
+    monkeypatch.setenv("TTS_SERVER_DEV", value)
+    assert main._env_flag("TTS_SERVER_DEV") is expected
 
 
 # ---------------------------------------------------------------------------
