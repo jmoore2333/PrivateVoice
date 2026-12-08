@@ -45,6 +45,11 @@ jobs:
       - name: Run lint and type check
         run: pnpm check
 
+      # The `~` pins in src-tauri/Cargo.toml hold the tauri 2.11 line; each needs
+      # a Dependabot ignore entry or the weekly cargo group crosses it.
+      - name: Check Dependabot ignores cover the Cargo.toml pins
+        run: bash scripts/check-dependabot-pins.sh
+
   unit-tests:
     name: Unit Tests
     runs-on: ubuntu-latest
@@ -136,6 +141,12 @@ jobs:
       - name: Stage bundle resources
         shell: bash
         run: bash scripts/stage-resources.sh
+
+      # release.yml's "Collect installers" step only runs on a tag. Exercise it
+      # here on every OS, including Git Bash + the native jq.exe on Windows.
+      - name: Test release installer collection
+        shell: bash
+        run: bash scripts/test-collect-installers.sh
 
       - name: Run Rust unit tests
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
