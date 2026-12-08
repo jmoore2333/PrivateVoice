@@ -1,9 +1,9 @@
 # Full release build for PrivateVoice — deferred dependency installer
 #
 # No longer builds a PyInstaller sidecar. Instead, bundles:
-#   - uv binary (Python package manager)
+#   - uv binary (Python package manager, pinned and SHA-256 verified)
 #   - tts_server/ Python source
-#   - requirements.txt
+#   - runtime\pylock.<variant>.toml (hash-locked dependency sets from python\uv.lock)
 #
 # On first launch, the app uses uv to install Python + dependencies
 # into the user's app data directory (no admin required).
@@ -32,54 +32,16 @@ Write-Host "Bundle format: $Bundle"
 Write-Host ""
 
 # -------------------------------------------------------
-# Step 1: Download uv binary
+# Steps 1-2: Stage bundle resources (uv, server source, dependency locks)
 # -------------------------------------------------------
-Write-Host "=== Step 1/4: Downloading uv Package Manager ==="
+Write-Host "=== Steps 1-2/4: Staging Bundle Resources ==="
 Write-Host ""
-& "$ScriptDir\download-uv.ps1"
-Write-Host ""
-
-# -------------------------------------------------------
-# Step 2: Stage Python source in resources
-# -------------------------------------------------------
-Write-Host "=== Step 2/4: Staging Python Source ==="
-Write-Host ""
-
-if (-not (Test-Path $ResourcesDir)) {
-    New-Item -ItemType Directory -Path $ResourcesDir -Force | Out-Null
+& "$ScriptDir\stage-resources.ps1"
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "Staging bundle resources failed"
+    exit 1
 }
-
-# Copy tts_server source
-$TtsServerSrc = Join-Path $ProjectRoot "python" | Join-Path -ChildPath "tts_server"
 $TtsServerDst = Join-Path $ResourcesDir "tts_server"
-
-if (Test-Path $TtsServerSrc) {
-    if (Test-Path $TtsServerDst) { Remove-Item -Recurse -Force $TtsServerDst }
-    Copy-Item -Recurse $TtsServerSrc $TtsServerDst
-    $FileCount = (Get-ChildItem $TtsServerDst -Recurse -File).Count
-    Write-Host "Copied tts_server/ ($FileCount files)"
-} else {
-    Write-Error "python/tts_server/ not found"
-    exit 1
-}
-
-# Copy requirements.txt
-$ReqSrc = Join-Path $ProjectRoot "python" | Join-Path -ChildPath "requirements.txt"
-$ReqDst = Join-Path $ResourcesDir "requirements.txt"
-
-if (Test-Path $ReqSrc) {
-    Copy-Item $ReqSrc $ReqDst
-    Write-Host "Copied requirements.txt"
-} else {
-    Write-Error "python/requirements.txt not found"
-    exit 1
-}
-
-# Verify staged dependency manifest hash
-Write-Host "Verifying dependency hash..."
-& "$ScriptDir\verify-dependency-hash.ps1"
-Write-Host ""
-
 Write-Host ""
 
 # -------------------------------------------------------
