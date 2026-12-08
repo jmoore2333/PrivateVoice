@@ -96,6 +96,16 @@ if git -C "$PROJECT_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
 $UNTRACKED
 git add them (or delete them) and re-run."
     fi
+    # Ignored files are not staged either, and build.rs would then report the
+    # staged copy as stale however often this script runs. Bytecode and
+    # dotfiles (.DS_Store, editor swap files) are fine: both sides skip them.
+    IGNORED="$(git -C "$PROJECT_ROOT" ls-files --others --ignored --exclude-standard -- python/tts_server \
+        | grep -Ev '(^|/)__pycache__/|\.py[co]$|(^|/)\.' || true)"
+    if [ -n "$IGNORED" ]; then
+        die "git-ignored files under python/tts_server would be left out of the bundle:
+$IGNORED
+Delete them (or move them out of python/tts_server) and re-run."
+    fi
     if [ -n "$(git -C "$PROJECT_ROOT" status --porcelain -- python/tts_server)" ]; then
         echo "WARNING: python/tts_server has uncommitted changes; they are staged as-is."
     fi

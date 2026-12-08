@@ -111,6 +111,15 @@ try {
         if ($Untracked) {
             Fail "untracked files under python/tts_server would be left out of the bundle: $($Untracked -join ', '). git add them (or delete them) and re-run."
         }
+        # Ignored files are not staged either, and build.rs would then report
+        # the staged copy as stale however often this script runs. Bytecode
+        # and dotfiles (.DS_Store, editor swap files) are fine: both sides
+        # skip them.
+        $Ignored = @(git -C $ProjectRoot -c core.quotepath=off ls-files --others --ignored --exclude-standard -- python/tts_server |
+            Where-Object { $_ -notmatch '(^|/)__pycache__/' -and $_ -notmatch '\.py[co]$' -and $_ -notmatch '(^|/)\.' })
+        if ($Ignored.Count -gt 0) {
+            Fail "git-ignored files under python/tts_server would be left out of the bundle: $($Ignored -join ', '). Delete them (or move them out of python/tts_server) and re-run."
+        }
         if (git -C $ProjectRoot status --porcelain -- python/tts_server) {
             Write-Host "WARNING: python/tts_server has uncommitted changes; they are staged as-is."
         }

@@ -230,7 +230,10 @@ fn under_any(path: &str, bases: &[String]) -> bool {
 }
 
 /// True when `info` is a PrivateVoice TTS sidecar that runs out of one of
-/// `app_data_dirs` (the app's own data directory, raw and canonical).
+/// `app_data_dirs`: the app's own data directories, raw and canonical. On
+/// Windows that is both the roaming dir and the local one, because new
+/// installs keep the runtime under `%LOCALAPPDATA%\<id>\python_env` while
+/// older installs keep it under `%APPDATA%\<id>\python_env`.
 ///
 /// Requires both:
 /// - `tts_server.main` as an argument (`python -u -m tts_server.main`), and
@@ -238,8 +241,8 @@ fn under_any(path: &str, bases: &[String]) -> bool {
 ///
 /// The executable alone is not enough to match on: on macOS it resolves the
 /// venv symlink to the managed interpreter, and on Windows the listener is the
-/// base interpreter started by the venv launcher. Both still live under
-/// `{appData}/python_env`, which is what the second condition checks.
+/// base interpreter started by the venv launcher. Both still live under the
+/// runtime's `python_env` directory, which is what the second condition checks.
 pub fn is_our_sidecar(info: &ProcInfo, app_data_dirs: &[String]) -> bool {
     let runs_server = info
         .cmd
@@ -419,8 +422,14 @@ fn alive_with_start(sys: &mut System, pid: Pid, start_time: u64) -> bool {
 /// Ask `pid` to exit, wait up to `grace`, then kill it. Returns true when the
 /// process is gone afterwards. No-op (true) if the PID is not running.
 ///
+/// `expected_start_time` is the start time recorded when the process was
+/// classified (e.g. as our orphan). If the PID now belongs to a process with a
+/// different start time, the classified process already exited and the PID
+/// was reused by something else: nothing is signalled and this returns true.
+/// `None` skips that check (the caller has no earlier snapshot).
+///
 /// On Windows there is no SIGTERM, so this goes straight to TerminateProcess.
-pub fn terminate_process(pid: u32, grace: Duration) -> bool {
+pub fn terminate_process(pid: u32, expected_start_time: Option<u64>, grace: Duration) -> bool {
     let spid = Pid::from_u32(pid);
     let mut sys = System::new();
     sys.refresh_processes_specifics(
@@ -432,6 +441,9 @@ pub fn terminate_process(pid: u32, grace: Duration) -> bool {
         return true;
     };
     let start_time = proc_.start_time();
+    if expected_start_time.is_some_and(|expected| expected != start_time) {
+        return true;
+    }
 
     if proc_.kill_with(sysinfo::Signal::Term) == Some(true) {
         let deadline = Instant::now() + grace;
@@ -503,8 +515,8 @@ pub fn descendants_under(root: u32, procs: &HashMap<u32, ProcInfo>, dirs: &[Stri
 }
 
 /// Kill every descendant of this process that runs a program from one of
-/// `dirs` (the app data dir and the bundled resources: the uv installer, the
-/// managed Python, the sidecar). WebView helper processes live elsewhere and
+/// `dirs` (the app data dirs, roaming and local, and the bundled resources:
+/// the uv installer, the managed Python, the sidecar). WebView helper processes live elsewhere and
 /// are left alone. Returns how many were killed.
 pub fn kill_own_descendants_under(dirs: &[String]) -> usize {
     kill_descendants_of(std::process::id(), dirs)
@@ -537,6 +549,21 @@ pub fn kill_descendants_of(root: u32, dirs: &[String]) -> usize {
         }
     }
     n
+}
+
+/// `dir_variants` for several directories, without duplicates. Used to build
+/// the "programs that are ours" list from directories that may coincide (on
+/// macOS and Linux the local and roaming app data dirs are the same).
+pub fn dirs_variants<'a>(dirs: impl IntoIterator<Item = &'a Path>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for d in dirs {
+        for v in dir_variants(d) {
+            if !out.iter().any(|o| norm(o) == norm(&v)) {
+                out.push(v);
+            }
+        }
+    }
+    out
 }
 
 /// String forms of `dir` for prefix matching: as given, and canonicalised
@@ -835,6 +862,79 @@ mod tests {
         );
     }
 
+    const WIN_LOCAL: &str = r"C:\Users\Jürgen\AppData\Local\com.privatevoice.desktop";
+
+    /// New Windows installs keep the runtime under %LOCALAPPDATA%: the
+    /// launcher, the real interpreter and the cwd all live there.
+    fn local_appdata_chain(app_alive: bool) -> HashMap<u32, ProcInfo> {
+        let env = format!(r"{}\python_env", WIN_LOCAL);
+        let launcher = format!(r"{}\venv\Scripts\python.exe", env);
+        let base = format!(
+            r"{}\python\cpython-3.11.18-windows-x86_64-none\python.exe",
+            env
+        );
+        let mut v = vec![
+            ProcInfo {
+                cwd: Some(PathBuf::from(&env)),
+                ..p(20, Some(10), 6, &launcher, &[&launcher, "-u", "-m", "tts_server.main"])
+            },
+            ProcInfo {
+                cwd: Some(PathBuf::from(&env)),
+                ..p(30, Some(20), 7, &base, &[&base, "-u", "-m", "tts_server.main"])
+            },
+        ];
+        if app_alive {
+            v.push(p(
+                10,
+                Some(4),
+                5,
+                r"C:\Program Files\PrivateVoice\PrivateVoice.exe",
+                &[],
+            ));
+        }
+        map(v)
+    }
+
+    #[test]
+    fn local_appdata_runtime_is_ours_when_the_local_dir_is_listed() {
+        let dirs = vec![WIN_DATA.to_string(), WIN_LOCAL.to_string()];
+        assert_eq!(
+            classify_port_holder(30, &local_appdata_chain(false), &dirs, "privatevoice"),
+            PortHolder::OurOrphan
+        );
+        // The walk goes interpreter -> launcher -> app.
+        assert_eq!(
+            classify_port_holder(30, &local_appdata_chain(true), &dirs, "privatevoice"),
+            PortHolder::LiveSibling { owner_pid: 10 }
+        );
+        // Stop and quit cleanup reach both the launcher and the interpreter.
+        let mut got = descendants_under(10, &local_appdata_chain(true), &dirs);
+        got.sort_unstable();
+        assert_eq!(got, vec![20, 30]);
+    }
+
+    #[test]
+    fn local_appdata_runtime_is_missed_with_roaming_only() {
+        // The 1.0.5 regression: with only %APPDATA% listed, an orphan under
+        // %LOCALAPPDATA% looks foreign and is never reclaimed or stopped.
+        let roaming_only = vec![WIN_DATA.to_string()];
+        assert!(matches!(
+            classify_port_holder(30, &local_appdata_chain(false), &roaming_only, "privatevoice"),
+            PortHolder::Foreign(_)
+        ));
+        assert!(descendants_under(10, &local_appdata_chain(true), &roaming_only).is_empty());
+    }
+
+    #[test]
+    fn dirs_variants_dedupes_coinciding_dirs() {
+        // macOS/Linux: app_local_data_dir == app_data_dir.
+        let a = Path::new(MAC_DATA);
+        let got = dirs_variants([a, a, Path::new(&MAC_DATA.to_uppercase())]);
+        assert_eq!(got, vec![MAC_DATA.to_string()]);
+        let got = dirs_variants([Path::new(WIN_DATA), Path::new(WIN_LOCAL)]);
+        assert_eq!(got, vec![WIN_DATA.to_string(), WIN_LOCAL.to_string()]);
+    }
+
     #[test]
     fn reused_parent_pid_is_not_an_owner() {
         let venv = format!("{}/python_env/venv/bin/python", MAC_DATA);
@@ -949,8 +1049,29 @@ mod tests {
             return;
         }
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
-        assert!(terminate_process(child.id(), Duration::from_millis(500)));
+        assert!(terminate_process(child.id(), None, Duration::from_millis(500)));
         let status = child.wait().unwrap();
         assert!(!status.success());
+    }
+
+    #[test]
+    fn terminate_skips_a_process_whose_start_time_changed() {
+        if cfg!(windows) {
+            return;
+        }
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let procs = snapshot_processes();
+        let real_start = procs[&child.id()].start_time;
+        // The classified process "was" one that started at another time: the
+        // PID was reused, so nothing may be signalled.
+        assert!(terminate_process(
+            child.id(),
+            Some(real_start.wrapping_add(1000)),
+            Duration::from_millis(200)
+        ));
+        assert!(child.try_wait().unwrap().is_none(), "unrelated process was killed");
+        // With the right start time it is terminated.
+        assert!(terminate_process(child.id(), Some(real_start), Duration::from_millis(500)));
+        assert!(!child.wait().unwrap().success());
     }
 }

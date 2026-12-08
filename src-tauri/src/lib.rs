@@ -12,7 +12,7 @@ compile_error!(
 use rand::{distributions::Alphanumeric, Rng};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -49,6 +49,10 @@ struct SidecarExitedEvent {
     /// True when it exited before its listener was verified (i.e. before the
     /// server ever became reachable).
     during_startup: bool,
+    /// Why the shell stopped the engine itself, when it did (for example a
+    /// listener that is not ours). Absent for a plain crash.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
 }
 
 /// Payload of the `sidecar-ready` event: the sidecar's listener is verified to
@@ -328,17 +332,41 @@ fn take_child(app: &tauri::AppHandle) -> Option<(Child, Option<ChildStdin>)> {
     guard.child.take().map(|c| (c, stdin))
 }
 
-/// Directories whose programs belong to us: the app data dir (managed Python,
+/// Our data directories, where the managed Python, the venv and the sidecar
+/// run from: the app data dir, the local app data dir and the runtime dir
+/// itself.
+///
+/// On Windows new installs keep the runtime under `%LOCALAPPDATA%` and older
+/// ones under `%APPDATA%` (see `env_manager::paths::python_env_dir`). Both are
+/// always listed, so an orphan from either location is recognised even if the
+/// runtime has since moved. On macOS and Linux the two coincide.
+fn our_data_dirs(app: &tauri::AppHandle) -> Vec<String> {
+    program_dirs(app, false)
+}
+
+/// Directories whose programs belong to us: our data dirs (managed Python,
 /// venv, sidecar) and the bundled resources (uv).
 fn owned_program_dirs(app: &tauri::AppHandle) -> Vec<String> {
-    let mut dirs = Vec::new();
+    program_dirs(app, true)
+}
+
+fn program_dirs(app: &tauri::AppHandle, include_resources: bool) -> Vec<String> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
     if let Ok(d) = app.path().app_data_dir() {
-        dirs.extend(sidecar_proc::dir_variants(&d));
+        dirs.push(d);
     }
-    if let Ok(d) = app.path().resource_dir() {
-        dirs.extend(sidecar_proc::dir_variants(&d));
+    if let Ok(d) = app.path().app_local_data_dir() {
+        dirs.push(d);
     }
-    dirs
+    if let Ok(d) = env_manager::paths::python_env_dir(app) {
+        dirs.push(d);
+    }
+    if include_resources {
+        if let Ok(d) = app.path().resource_dir() {
+            dirs.push(d);
+        }
+    }
+    sidecar_proc::dirs_variants(dirs.iter().map(PathBuf::as_path))
 }
 
 /// Kill a detached child and reap it, waiting at most ~2 s.
@@ -389,11 +417,9 @@ fn shutdown_sidecar(app: &tauri::AppHandle) {
 /// including another running PrivateVoice, is skipped for the next one in
 /// 8766..=8770.
 fn select_port(app: &tauri::AppHandle) -> Result<u16, String> {
-    let app_data_dirs = app
-        .path()
-        .app_data_dir()
-        .map(|d| sidecar_proc::dir_variants(&d))
-        .unwrap_or_default();
+    // Not the resource dir: a sidecar never runs from there, and listing it
+    // would only widen what reclaim may kill.
+    let app_data_dirs = our_data_dirs(app);
     let exe_stem = std::env::current_exe()
         .ok()
         .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
@@ -440,7 +466,10 @@ fn select_port(app: &tauri::AppHandle) -> Result<u16, String> {
                     "WARNING",
                     format!("Reclaiming port {} from orphaned engine PID {}", port, pid),
                 );
-                sidecar_proc::terminate_process(*pid, Duration::from_secs(2));
+                // The snapshot's start time: if the orphan has exited since
+                // and its PID was reused, the new process is left alone.
+                let start_time = procs.get(pid).map(|i| i.start_time);
+                sidecar_proc::terminate_process(*pid, start_time, Duration::from_secs(2));
             }
             thread::sleep(Duration::from_millis(300));
             if sidecar_proc::port_is_free(port) {
@@ -561,10 +590,22 @@ fn spawn_monitor(app: &tauri::AppHandle, generation: u64) {
             SidecarExitedEvent {
                 code: status.code(),
                 during_startup,
+                message: None,
             },
         );
         return;
     });
+}
+
+/// `sidecar-exited` payload for an engine the shell stopped itself because the
+/// port's listener was not ours. It never became reachable, so it counts as
+/// during startup; there is no exit code to report.
+fn safety_stop_event(message: String) -> SidecarExitedEvent {
+    SidecarExitedEvent {
+        code: None,
+        during_startup: true,
+        message: Some(message),
+    }
 }
 
 /// The sidecar says it is listening. Before telling the UI, check that the
@@ -626,10 +667,20 @@ fn on_server_listening(app: &tauri::AppHandle, generation: u64) {
                         None
                     }
                 };
+                let stopped_here = taken.is_some();
                 if let Some((child, stdin)) = taken {
                     stop_child(&app, child, stdin);
                 }
-                emit_startup(&app, "error", msg, 0);
+                emit_startup(&app, "error", msg.clone(), 0);
+                // The monitor sees the generation change and stays silent, and
+                // the UI ignores startup phases once it has started (e.g. on a
+                // Restart). Report the stop as an engine exit so the UI stops
+                // polling and offers Restart in either phase.
+                if stopped_here
+                    && !app.state::<SidecarControl>().shutting_down.load(Ordering::SeqCst)
+                {
+                    let _ = app.emit("sidecar-exited", safety_stop_event(msg));
+                }
                 return;
             }
         }
@@ -721,9 +772,6 @@ fn start_tts_server_blocking(app: tauri::AppHandle) -> Result<String, String> {
     if let Some((child, stdin)) = take_child(&app) {
         stop_child(&app, child, stdin);
     }
-
-    let port = select_port(&app)?;
-    control.port.store(port, Ordering::SeqCst);
 
     // Keep all Hugging Face artifacts inside app-managed storage.
     let hf_home = env_manager::paths::huggingface_home_dir(&app)?;
@@ -836,6 +884,12 @@ fn start_tts_server_blocking(app: tauri::AppHandle) -> Result<String, String> {
     if control.shutting_down.load(Ordering::SeqCst) {
         return Err("PrivateVoice is shutting down".to_string());
     }
+
+    // Probe the port only now, right before the spawn: first-run setup can
+    // take many minutes, and a port found free before it may be taken by the
+    // time the engine binds. Orphan reclaim still happens before the bind.
+    let port = select_port(&app)?;
+    control.port.store(port, Ordering::SeqCst);
 
     apply_sidecar_env(&mut cmd, port, &access_token, &hf_home, &hf_hub_cache);
     cmd.stdin(Stdio::piped())
@@ -1128,22 +1182,74 @@ fn setup_webkit_permissions(window: &tauri::WebviewWindow) {
     });
 }
 
+/// The bundle identifier, as in tauri.conf.json (a test keeps them in step).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const BUNDLE_IDENTIFIER: &str = "com.privatevoice.desktop";
+
+/// Where tauri-plugin-single-instance 2.4 puts its lock socket on macOS:
+/// `/tmp/<identifier with . and - as _>_si.sock`. /tmp is shared by every
+/// account on the Mac.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn single_instance_socket_path(identifier: &str) -> PathBuf {
+    PathBuf::from(format!("/tmp/{}_si.sock", identifier.replace(['.', '-'], "_")))
+}
+
+/// True when something at `path` belongs to another account.
+///
+/// The plugin connects to that socket and, if anything accepts, exits this
+/// launch silently. Another account (a second user's running PrivateVoice
+/// under fast user switching, or a hostile local user) could therefore stop
+/// this user's app from opening.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn path_owned_by_other_user(path: &Path, my_uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .map(|m| m.uid() != my_uid)
+        .unwrap_or(false)
+}
+
+/// Whether to register the single-instance plugin. On macOS it is skipped
+/// (with a warning) when its fixed /tmp socket belongs to another account, so
+/// this launch opens normally instead of exiting; a second PrivateVoice of
+/// this user then just gets the next free engine port. Windows and Linux use
+/// per-user locks, so the plugin is always used there.
+fn single_instance_lock_usable() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let socket = single_instance_socket_path(BUNDLE_IDENTIFIER);
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        if path_owned_by_other_user(&socket, uid) {
+            eprintln!(
+                "WARNING: {} belongs to another user; single-instance check disabled for this launch",
+                socket.display()
+            );
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let access_token = generate_access_token();
 
     #[allow(unused_mut)]
-    let mut builder = tauri::Builder::default()
-        // Must be registered first. A second launch hands its arguments to the
-        // running instance and exits, instead of starting a second engine (and
-        // reclaiming the first instance's port out from under it).
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    let mut builder = tauri::Builder::default();
+    // Must be registered first. A second launch hands its arguments to the
+    // running instance and exits, instead of starting a second engine (and
+    // reclaiming the first instance's port out from under it).
+    if single_instance_lock_usable() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
                 let _ = window.show();
                 let _ = window.set_focus();
             }
-        }))
+        }));
+    }
+    builder = builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init());
@@ -1231,10 +1337,65 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_sidecar_env, classify_log_line, sidecar_env, SIDECAR_ENV_REMOVE};
+    use super::{
+        apply_sidecar_env, classify_log_line, safety_stop_event, sidecar_env, SidecarExitedEvent,
+        SIDECAR_ENV_REMOVE,
+    };
     use std::collections::HashMap;
     use std::ffi::OsStr;
     use std::path::Path;
+
+    #[test]
+    fn single_instance_socket_matches_the_plugin_and_config() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(conf["identifier"], super::BUNDLE_IDENTIFIER);
+        assert_eq!(
+            super::single_instance_socket_path(super::BUNDLE_IDENTIFIER),
+            Path::new("/tmp/com_privatevoice_desktop_si.sock")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_path_of_another_user_is_detected() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("pv-si-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("x.sock");
+        std::fs::write(&f, b"").unwrap();
+        let mine = std::fs::metadata(&f).unwrap().uid();
+        assert!(!super::path_owned_by_other_user(&f, mine));
+        assert!(super::path_owned_by_other_user(&f, mine.wrapping_add(1)));
+        // Nothing there: the plugin may create its own socket.
+        assert!(!super::path_owned_by_other_user(&dir.join("missing"), mine));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn crash_event_payload_is_unchanged() {
+        // Contract C3: { code, during_startup }, nothing else for a crash.
+        let v = serde_json::to_value(SidecarExitedEvent {
+            code: Some(137),
+            during_startup: false,
+            message: None,
+        })
+        .unwrap();
+        assert_eq!(v, serde_json::json!({ "code": 137, "during_startup": false }));
+    }
+
+    #[test]
+    fn safety_stop_is_reported_as_an_exit_with_its_reason() {
+        let v = serde_json::to_value(safety_stop_event("port 8765 is not ours".into())).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "code": null,
+                "during_startup": true,
+                "message": "port 8765 is not ours"
+            })
+        );
+    }
 
     #[test]
     fn stderr_warnings_are_not_errors() {

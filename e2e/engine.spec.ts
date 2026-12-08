@@ -152,6 +152,36 @@ test.describe('Engine stopped after startup', () => {
     await expect(page.getByText('The speech engine stopped unexpectedly (exit code 1).')).toBeVisible();
     await expect(page.getByRole('button', { name: 'Retry' })).toBeVisible();
   });
+
+  test('a safety stop after startup shows its reason and can be restarted', async ({ page }) => {
+    await setupMocks(page, { ...defaultMockState });
+    await seedSettings(page);
+    await openApp(page);
+
+    // The shell stopped the engine because another program held its port.
+    const reason = 'Another program is answering on port 8765, not PrivateVoice\'s speech engine.';
+    await emitTauriEvent(page, 'sidecar-exited', { code: null, during_startup: true, message: reason });
+
+    const banner = page.getByTestId('engine-stopped-banner');
+    await expect(banner).toContainText('The speech engine stopped unexpectedly.');
+    await expect(banner).toContainText(reason);
+    await banner.getByRole('button', { name: 'Restart engine' }).click();
+    await expect(banner).toBeHidden({ timeout: 10000 });
+  });
+
+  test('a safety stop during startup shows its reason with Retry', async ({ page }) => {
+    await setupMocks(page, { ...defaultMockState });
+    await seedSettings(page);
+    await page.route('**/127.0.0.1:8765/health', (route) => route.fulfill({ status: 503, body: '' }));
+    await page.goto('/');
+    await expect.poll(async () => (await invokedCommands(page)).includes('start_tts_server')).toBe(true);
+
+    const reason = 'Another program is answering on port 8765, not PrivateVoice\'s speech engine.';
+    await emitTauriEvent(page, 'sidecar-exited', { code: null, during_startup: true, message: reason });
+
+    await expect(page.getByText(reason)).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Retry' })).toBeVisible();
+  });
 });
 
 test.describe('Model lock while work runs', () => {
