@@ -1,5 +1,7 @@
 # AppImage Issues (Deferred)
 
+> **v1.0.5:** not re-verified. Linux builds (including the AppImage) are published by CI but untested by the maintainer, so this issue may still apply. Prefer the `.deb` or `.rpm`.
+
 ## Status
 
 - As of **February 13, 2026**, `.deb` builds are functional in current testing.
