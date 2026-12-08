@@ -167,7 +167,7 @@
       id: 'getting-started',
       title: 'Getting Started',
       type: 'text',
-      content: `PrivateVoice is a personal voice studio that runs entirely on your machine. No cloud services, no subscriptions — just powerful TTS capabilities powered by Qwen3-TTS. Works on Windows (NVIDIA GPU) and macOS (Apple Silicon).
+      content: `PrivateVoice is a personal voice studio that runs entirely on your machine. No cloud services, no subscriptions, no telemetry — just text-to-speech powered by Qwen3-TTS. Tested on macOS with Apple Silicon; Windows and Linux builds are provided but untested (see System Requirements).
 
 Three modes to explore:
   - Custom Voice — Use preset speakers with optional style instructions
@@ -190,7 +190,7 @@ Model mapping:
       type: 'voice-guides',
       subsections: [
         { title: 'Preset timbres', text: 'Choose from 9 preset speakers spanning English, Chinese, Japanese, and Korean. Each timbre has distinct age, gender, and dialect characteristics.' },
-        { title: 'Instruction control', text: 'Style instructions control tone, emotion, pace, and emphasis. Instruction control is strongest on the 1.7B CustomVoice model; 0.6B CustomVoice is faster but less expressive.' },
+        { title: 'Instruction control', text: 'Style instructions control tone, emotion, pace, and emphasis. Style instructions work on the 1.7B CustomVoice model only. The 0.6B CustomVoice model is faster but ignores style instructions.' },
         { title: 'Best results', text: 'Keep instructions concise and direct. Combine 2-3 attributes (emotion + pace + texture) for consistent output.' },
       ]
     },
@@ -252,7 +252,7 @@ Model mapping:
         },
         {
           title: 'Changing settings during batch mode',
-          text: 'The voice panel stays visible and editable while files are queued, so you can adjust the voice before starting. It locks while a batch is running — changing the voice mid-run would produce inconsistent output across files. Cancel, adjust, and start again.',
+          text: 'The voice panel stays visible and editable while files are queued, so you can adjust the voice before starting. While a batch runs, the voice panel is dimmed and model switching is disabled. The batch uses the settings it started with, so changes apply to the next run. To change the voice, cancel, adjust, and start again.',
         },
         {
           title: 'One voice per batch',
@@ -307,17 +307,30 @@ Model mapping:
       type: 'text',
       content: `16GB+ RAM recommended. GPU strongly recommended for usable generation speeds.
 
-Supported platforms:
-  - Windows (NVIDIA GPU) - CUDA acceleration, fully supported
-  - macOS (Apple Silicon) - MPS acceleration, fully supported
-  - macOS (Intel) - CPU only, significantly slower
-  - Linux (NVIDIA GPU) - CUDA acceleration, coming soon
+Platforms:
+  - macOS (Apple Silicon) - MPS acceleration. This is the platform releases are tested on.
+  - Windows (x64) - builds are provided, untested. NVIDIA GPU (CUDA) or CPU.
+  - Linux (x64: .deb, .rpm, AppImage) - builds are provided, untested. NVIDIA GPU (CUDA) or CPU.
+  - Intel Macs are not supported.
 
 Memory requirements:
   - 0.6B models: ~8GB RAM
   - 1.7B models: ~12GB RAM
 
-First launch installs a local Python environment and dependencies (~2-5 min). Models download from HuggingFace on first use (1.2-3.4GB each).`
+First launch installs a local Python environment and dependencies (~2-5 min). Each model downloads from Hugging Face the first time you use it (1.2-3.4GB each), at a fixed, pinned version.`
+    },
+    {
+      id: 'privacy',
+      title: 'Privacy & Network Use',
+      type: 'text',
+      content: `PrivateVoice sends no telemetry, analytics or crash reports. Your text, recordings, voices and generated audio stay on your computer.
+
+The app goes online only to:
+  - Install its Python runtime and packages on first launch, after an update, or after a Full rebuild.
+  - Download each speech model from Hugging Face the first time you use it, at a fixed, pinned version. Models already downloaded are used offline.
+  - Download the speech-recognition model from Hugging Face the first time you use Auto-transcribe (if enabled).
+
+Links to GitHub and other sites open in your browser only when you click them.`
     },
     {
       id: 'tips',
@@ -349,7 +362,7 @@ Getting the best quality:
         },
         {
           title: "Generation taking too long",
-          text: "Typical times: 0.6B model 5-15s, 1.7B model 15-60s depending on text length and GPU. CPU-only mode is significantly slower. Longer text takes more time — try shorter passages first. You can cancel generation with the Cancel button."
+          text: "Typical times: 0.6B model 5-15s, 1.7B model 15-60s depending on text length and GPU. CPU-only mode is significantly slower. Longer text takes more time — try shorter passages first. Cancel asks the engine to stop; it may finish the step it is on first, and the button shows “Stopping...” until it has."
         },
         {
           title: "Wrong model for mode",
@@ -374,7 +387,10 @@ Generation:
 
 Navigation:
   - Cmd/Ctrl + 1/2/3 - Switch modes
-  - Escape - Close panels`
+  - Escape - Close the open panel or dialog, or cancel a rename
+
+Shortcuts other than Escape are paused while a panel or dialog is open. Space
+plays audio only when focus is not on a button, link or text field.`
     },
   ];
 </script>
@@ -417,6 +433,7 @@ Navigation:
           <button
             class="w-full flex items-center justify-between p-4 text-left hover:bg-[var(--color-bg-hover)] transition-colors"
             onclick={() => toggleSection(section.id)}
+            aria-expanded={expandedSections.has(section.id)}
           >
             <span class="text-sm font-semibold text-[var(--color-text-primary)] uppercase tracking-wider">
               {section.title}
