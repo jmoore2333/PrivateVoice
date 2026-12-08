@@ -1,16 +1,24 @@
 import {
   ttsClient,
   isCancellation,
+  type BatchItem,
   type BatchProgress,
   type BatchRequest,
 } from "$lib/api/ttsClient";
 import { settingsStore } from "./settingsStore.svelte";
+import { saveBlobAs, localTimestamp } from "$lib/utils/exportFile";
 
 export interface BatchFile {
   id: string;
   name: string;
   text: string;
-  outputFilename: string;
+  /**
+   * Output file name WITHOUT extension. The extension comes from the export
+   * format when the batch starts, because the format can change after files
+   * are queued (the old code always appended .wav, so MP3 batches produced
+   * "name.wav.mp3").
+   */
+  outputName: string;
   charCount: number;
 }
 
@@ -62,6 +70,79 @@ export const BATCH_STALL_TIMEOUT_MS = 30 * 60 * 1000;
  */
 export const MAX_BATCH_ITEM_CHARS = 2000;
 
+/** Extensions accepted by the picker and by drag and drop. */
+export const BATCH_TEXT_EXTENSIONS = [".txt", ".md"];
+
+const MAX_OUTPUT_STEM_LENGTH = 120;
+const WINDOWS_RESERVED_STEM = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+// Characters no supported file system accepts in a name, plus control characters.
+// eslint-disable-next-line no-control-regex
+const UNSAFE_FILENAME_CHARS = /[\/\\:*?"<>|\u0000-\u001f\u007f]+/g;
+
+/**
+ * Turn a name into a safe output file stem (no extension).
+ *
+ * Unicode letters and digits are kept: the old ASCII allow-list turned every
+ * Chinese, Japanese, Korean or Cyrillic name into "output", so whole batches
+ * collapsed onto one ZIP entry. NFC-normalised (macOS hands over decomposed
+ * names); path separators, characters Windows forbids and control characters
+ * become "_"; leading dots and trailing dots or spaces are trimmed; Windows
+ * reserved names get a "_" prefix. Returns "" when nothing usable is left.
+ */
+export function sanitizeOutputStem(input: string): string {
+  let stem = input
+    .normalize("NFC")
+    .replace(UNSAFE_FILENAME_CHARS, "_")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^\.+/, "")
+    .replace(/[. ]+$/, "");
+  if (stem.length > MAX_OUTPUT_STEM_LENGTH) {
+    stem = stem.slice(0, MAX_OUTPUT_STEM_LENGTH).replace(/[. ]+$/, "");
+  }
+  if (WINDOWS_RESERVED_STEM.test(stem.split(".")[0] ?? "")) stem = `_${stem}`;
+  return stem;
+}
+
+/** Drop a trailing audio extension a user may have typed; the format decides it. */
+function stripAudioExtension(name: string): string {
+  return name.replace(/\.(wav|mp3)$/i, "");
+}
+
+/**
+ * Make every name unique, case-insensitively (APFS and NTFS are
+ * case-insensitive), by appending " (2)", " (3)", ... Empty names fall back
+ * to item_<n>, matching the server's fallback.
+ */
+export function dedupeOutputNames(names: string[]): string[] {
+  const used = new Set<string>();
+  return names.map((raw, index) => {
+    const base = sanitizeOutputStem(stripAudioExtension(raw)) || `item_${index + 1}`;
+    let candidate = base;
+    for (let n = 2; used.has(candidate.toLowerCase()); n++) {
+      candidate = `${base} (${n})`;
+    }
+    used.add(candidate.toLowerCase());
+    return candidate;
+  });
+}
+
+/** The request items for the queued files, with unique names in the chosen format. */
+export function buildBatchItems(files: BatchFile[], format: string): BatchItem[] {
+  const ext = format === "mp3" ? "mp3" : "wav";
+  const names = dedupeOutputNames(files.map((f) => f.outputName));
+  return files.map((file, i) => ({ text: file.text, output_filename: `${names[i]}.${ext}` }));
+}
+
+function isAcceptedTextFile(file: File): boolean {
+  const lower = file.name.toLowerCase();
+  return (
+    BATCH_TEXT_EXTENSIONS.some((ext) => lower.endsWith(ext)) ||
+    file.type === "text/plain" ||
+    file.type === "text/markdown"
+  );
+}
+
 function createBatchStore() {
   let state = $state<BatchState>({
     files: [],
@@ -84,16 +165,16 @@ function createBatchStore() {
     return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   }
 
-  function sanitizeOutputFilename(input: string): string {
-    const safe = input
-      .replace(/\.[^/.]+$/, "")
-      .replace(/[^A-Za-z0-9._-]+/g, "_")
-      .replace(/^_+|_+$/g, "");
-    return safe || "output";
+  /** Make the queued output names unique, renaming only the later duplicates. */
+  function withUniqueNames(files: BatchFile[]): BatchFile[] {
+    const names = dedupeOutputNames(files.map((f) => f.outputName));
+    return files.map((file, i) => (file.outputName === names[i] ? file : { ...file, outputName: names[i] }));
   }
 
   async function addFiles(input: FileList | File[]) {
-    const files = Array.from(input);
+    const all = Array.from(input);
+    const files = all.filter(isAcceptedTextFile);
+    const notText = all.filter((file) => !isAcceptedTextFile(file)).map((file) => file.name);
     const added: BatchFile[] = [];
     const rejected: string[] = [];
     let emptyCount = 0;
@@ -108,17 +189,16 @@ function createBatchStore() {
         rejected.push(`${file.name} (${text.length.toLocaleString()} characters)`);
         continue;
       }
-      const base = sanitizeOutputFilename(file.name || "output");
       added.push({
         id: makeId(),
         name: file.name,
         text,
-        outputFilename: `${base}.wav`,
+        outputName: (file.name || "").replace(/\.[^/.]+$/, ""),
         charCount: text.length,
       });
     }
 
-    state.files = [...state.files, ...added];
+    state.files = withUniqueNames([...state.files, ...added]);
 
     // Report every reason separately. The old single message claimed nothing
     // was valid even when the real problem was one oversized file among several.
@@ -133,6 +213,11 @@ function createBatchStore() {
     if (emptyCount > 0) {
       problems.push(`Skipped ${emptyCount} empty file${emptyCount === 1 ? "" : "s"}.`);
     }
+    if (notText.length > 0) {
+      problems.push(
+        `Skipped ${notText.length === 1 ? "a file that is" : "files that are"} not .txt or .md: ${notText.join(", ")}.`
+      );
+    }
     if (added.length === 0 && problems.length === 0) {
       problems.push("No valid text files were added.");
     }
@@ -144,9 +229,23 @@ function createBatchStore() {
     state.files = state.files.filter((file) => file.id !== id);
   }
 
-  function updateOutputFilename(id: string, value: string) {
+  /** Store what the user is typing; it is cleaned up when the field is left. */
+  function updateOutputName(id: string, value: string) {
     state.files = state.files.map((file) =>
-      file.id === id ? { ...file, outputFilename: value } : file
+      file.id === id ? { ...file, outputName: value } : file
+    );
+  }
+
+  /** Clean up an edited name and keep it unique among the queued files. */
+  function commitOutputName(id: string) {
+    const edited = state.files.find((file) => file.id === id);
+    if (!edited) return;
+    const others = state.files.filter((file) => file.id !== id);
+    // The file being edited yields to the names already in the queue.
+    const names = dedupeOutputNames([...others.map((f) => f.outputName), edited.outputName]);
+    const finalName = names[names.length - 1];
+    state.files = state.files.map((file) =>
+      file.id === id ? { ...file, outputName: finalName } : file
     );
   }
 
@@ -176,13 +275,13 @@ function createBatchStore() {
 
   function handleStall() {
     stalledOut = true;
-    // Abort FIRST. abortGeneration is local and synchronous, so it guarantees
+    // Abort FIRST. abortBatch is local and synchronous, so it guarantees
     // generateBatch rejects and the `finally` runs (clearing this interval).
     // Awaiting the network call first would mean a hung /cancel-generation
     // leaves the batch pending forever — the exact hang this watchdog exists
     // to end. The two are independent requests; cancelBatch is best-effort
     // courtesy so the server stops burning CPU (issue #13: 25 minutes of it).
-    ttsClient.abortGeneration();
+    ttsClient.abortBatch();
     void ttsClient.cancelBatch().catch(() => {
       // Best-effort — we are giving up either way.
     });
@@ -236,6 +335,11 @@ function createBatchStore() {
   }
 
   async function startBatch(request: BatchRequest) {
+    // One batch at a time. A second Start (a double-click while the reference
+    // audio was being encoded) used to get a 409, and its cleanup then stopped
+    // the first batch's progress poll and stall watchdog and unlocked the UI
+    // while the first batch was still generating.
+    if (state.isProcessing) return;
     if (state.files.length === 0) {
       state.error = "Add at least one text file to start batch processing.";
       return;
@@ -253,6 +357,7 @@ function createBatchStore() {
     };
 
     startPolling();
+    const ownTimer = progressTimer;
     try {
       const zipBlob = await ttsClient.generateBatch(request);
       state.zipBlob = zipBlob;
@@ -288,7 +393,8 @@ function createBatchStore() {
         state.progress = { ...state.progress, status: "error" };
       }
     } finally {
-      stopPolling();
+      // Only stop the timer this run started.
+      if (progressTimer === ownTimer) stopPolling();
       state.isProcessing = false;
     }
   }
@@ -299,46 +405,28 @@ function createBatchStore() {
     } catch {
       // Best-effort cancellation request.
     }
-    ttsClient.abortGeneration();
+    ttsClient.abortBatch();
     state.progress = { ...state.progress, status: "cancelling" };
   }
 
-  async function downloadResults() {
+  /**
+   * Save the batch ZIP through the native save dialog. A failed save is shown
+   * to the user; it no longer falls through to a browser download.
+   */
+  async function downloadResults(): Promise<void> {
     if (!state.zipBlob) return;
-
-    const now = new Date();
-    const datestamp = now.toISOString().slice(0, 10);
-    const timestamp = now.toTimeString().slice(0, 8).replace(/:/g, "");
-    const filename = `PrivateVoice_Batch_${datestamp}_${timestamp}.zip`;
-
+    const filename = `PrivateVoice_Batch_${localTimestamp()}.zip`;
     try {
-      const { save } = await import("@tauri-apps/plugin-dialog");
-      const { writeFile } = await import("@tauri-apps/plugin-fs");
-
-      const defaultPath = settingsStore.state.exportFolder
-        ? `${settingsStore.state.exportFolder}/${filename}`
-        : filename;
-
-      const filePath = await save({
-        defaultPath,
-        filters: [{ name: "ZIP Archive", extensions: ["zip"] }],
-      });
-
-      if (filePath) {
-        const arrayBuffer = await state.zipBlob.arrayBuffer();
-        await writeFile(filePath, new Uint8Array(arrayBuffer));
-      }
-      return;
-    } catch {
-      // Not in Tauri or plugin unavailable — fall back to browser download.
+      await saveBlobAs(
+        state.zipBlob,
+        filename,
+        { name: "ZIP Archive", extensions: ["zip"] },
+        settingsStore.state.exportFolder
+      );
+    } catch (e) {
+      console.error("[batch] saving the ZIP failed:", e);
+      state.error = `Saving the ZIP failed: ${e instanceof Error ? e.message : String(e)}`;
     }
-
-    const url = URL.createObjectURL(state.zipBlob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    a.click();
-    URL.revokeObjectURL(url);
   }
 
   return {
@@ -347,7 +435,8 @@ function createBatchStore() {
     },
     addFiles,
     removeFile,
-    updateOutputFilename,
+    updateOutputName,
+    commitOutputName,
     clearFiles,
     setError,
     startBatch,

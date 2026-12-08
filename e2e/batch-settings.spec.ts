@@ -132,8 +132,25 @@ test.describe('Batch file pre-flight (issue #13)', () => {
 
     await expect(page.getByText('No files queued.')).toHaveCount(0);
     await expect(page.getByText('fine.txt')).toBeVisible();
-    // The queue row carries an editable output filename derived from the input.
-    await expect(page.locator('input[type="text"]').first()).toHaveValue('fine.wav');
+    // The queue row carries an editable output name derived from the input;
+    // the extension follows the export format and is shown, not typed.
+    await expect(page.getByLabel('Output file name for fine.txt')).toHaveValue('fine');
+    await expect(page.getByText('.wav', { exact: true })).toBeVisible();
+  });
+
+  test('non-Latin file names keep their own output names', async ({ page }) => {
+    await setupMocks(page);
+    await setupWithBatchEnabled(page);
+    await openApp(page);
+    await toggleBatchMode(page);
+
+    await page.locator('input[type="file"][accept*=".txt"]').setInputFiles([
+      { name: '第一章.txt', mimeType: 'text/plain', buffer: Buffer.from('一') },
+      { name: '第二章.txt', mimeType: 'text/plain', buffer: Buffer.from('二') },
+    ]);
+
+    await expect(page.getByLabel('Output file name for 第一章.txt')).toHaveValue('第一章');
+    await expect(page.getByLabel('Output file name for 第二章.txt')).toHaveValue('第二章');
   });
 });
 
@@ -162,5 +179,53 @@ test.describe('Help answers the reported questions (issue #13)', () => {
       page.getByText(/applies your current voice configuration to every queued file/i)
     ).toBeVisible();
     await expect(page.getByText(/informational, not failures/i)).toBeVisible();
+  });
+});
+
+test.describe('Batch drag and drop (native drop handling is off in the shell)', () => {
+  /** Dispatch an HTML5 drag-and-drop of `files` onto `selector`, as WebKit does. */
+  async function dropFiles(page: Page, selector: string, files: Array<{ name: string; type: string; text: string }>) {
+    return page.evaluate(
+      ([sel, list]) => {
+        const target = document.querySelector(sel)!;
+        const data = new DataTransfer();
+        for (const f of list) data.items.add(new File([f.text], f.name, { type: f.type }));
+        target.dispatchEvent(new DragEvent('dragover', { dataTransfer: data, bubbles: true, cancelable: true }));
+        const drop = new DragEvent('drop', { dataTransfer: data, bubbles: true, cancelable: true });
+        target.dispatchEvent(drop);
+        return drop.defaultPrevented;
+      },
+      [selector, files] as const
+    );
+  }
+
+  test('files dropped on the zone are queued; other file types are named and refused', async ({ page }) => {
+    await setupMocks(page);
+    await setupWithBatchEnabled(page);
+    await openApp(page);
+    await toggleBatchMode(page);
+
+    const handled = await dropFiles(page, '[aria-label="Drop text files or browse"]', [
+      { name: '第一章.txt', type: 'text/plain', text: 'One.' },
+      { name: 'notes.md', type: '', text: 'Two.' },
+      { name: 'photo.png', type: 'image/png', text: 'x' },
+    ]);
+    expect(handled).toBe(true);
+
+    await expect(page.getByText('第一章.txt')).toBeVisible();
+    await expect(page.getByText('notes.md')).toBeVisible();
+    await expect(page.getByText(/photo\.png/)).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Process All' })).toBeEnabled();
+  });
+
+  test('a file dropped outside the zone is refused, so it cannot replace the app', async ({ page }) => {
+    await setupMocks(page);
+    await setupWithBatchEnabled(page);
+    await openApp(page);
+
+    const handled = await dropFiles(page, 'nav', [{ name: 'a.txt', type: 'text/plain', text: 'x' }]);
+    // preventDefault stops the webview from navigating to the file.
+    expect(handled).toBe(true);
+    await expect(page.locator('nav')).toBeVisible();
   });
 });

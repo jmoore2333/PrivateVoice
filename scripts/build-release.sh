@@ -2,9 +2,9 @@
 # Full release build for PrivateVoice — deferred dependency installer
 #
 # No longer builds a PyInstaller sidecar. Instead, bundles:
-#   - uv binary (Python package manager)
+#   - uv binary (Python package manager, pinned and SHA-256 verified)
 #   - tts_server/ Python source
-#   - requirements.txt
+#   - runtime/pylock.<variant>.toml (hash-locked dependency sets from python/uv.lock)
 #
 # On first launch, the app uses uv to install Python + dependencies
 # into the user's app data directory (no admin required).
@@ -31,50 +31,19 @@ OS=$(uname -s)
 echo "Detected OS: $OS"
 echo ""
 
-# Step 1: Download uv binary for this platform
-echo "=== Step 1/4: Downloading uv Package Manager ==="
+# Steps 1-2: Stage the bundle resources for this machine's target: the
+# checksum-verified uv, the server source (tracked files only, no bytecode),
+# and one hash-locked dependency export per torch variant.
+echo "=== Steps 1-2/4: Staging Bundle Resources ==="
 echo ""
-bash "$SCRIPT_DIR/download-uv.sh"
+bash "$SCRIPT_DIR/stage-resources.sh"
 echo ""
-
-# Step 2: Copy Python source to resources
-echo "=== Step 2/4: Staging Python Source ==="
-echo ""
-
 RESOURCES_DIR="src-tauri/resources"
-mkdir -p "$RESOURCES_DIR"
-
-# Copy tts_server source
-if [ -d "python/tts_server" ]; then
-    rm -rf "$RESOURCES_DIR/tts_server"
-    cp -r "python/tts_server" "$RESOURCES_DIR/tts_server"
-    FILE_COUNT=$(find "$RESOURCES_DIR/tts_server" -type f | wc -l | tr -d ' ')
-    echo "Copied tts_server/ ($FILE_COUNT files)"
-else
-    echo "ERROR: python/tts_server/ not found"
-    exit 1
-fi
-
-# Copy requirements.txt
-if [ -f "python/requirements.txt" ]; then
-    cp "python/requirements.txt" "$RESOURCES_DIR/requirements.txt"
-    echo "Copied requirements.txt"
-else
-    echo "ERROR: python/requirements.txt not found"
-    exit 1
-fi
-
-# Verify staged dependency manifest hash
-echo "Verifying dependency hash..."
-bash "$SCRIPT_DIR/verify-dependency-hash.sh"
-echo ""
-
-echo ""
 
 # Step 3: Install frontend dependencies
 echo "=== Step 3/4: Installing Frontend Dependencies ==="
 echo ""
-pnpm install
+pnpm install --frozen-lockfile
 echo ""
 
 # Step 4: Build Tauri app
@@ -106,7 +75,7 @@ SRC_SIZE=$(du -sh "$RESOURCES_DIR/tts_server" 2>/dev/null | cut -f1 || echo "?")
 echo "Bundled resources:"
 echo "  uv binary:     $UV_SIZE"
 echo "  tts_server/:   $SRC_SIZE"
-echo "  requirements:  $(wc -l < "$RESOURCES_DIR/requirements.txt") lines"
+echo "  runtime locks: $(cd "$RESOURCES_DIR/runtime" && ls pylock.*.toml | tr '\n' ' ')"
 echo ""
 
 # Find and display the built artifacts

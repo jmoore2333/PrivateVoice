@@ -69,6 +69,9 @@ src-tauri/resources/uv
 src-tauri/resources/uv.exe
 src-tauri/resources/tts_server/
 src-tauri/resources/requirements.txt
+src-tauri/resources/runtime/
+src-tauri/resources/.uv-target
+src-tauri/resources/.stage-info
 
 # Models (downloaded at runtime)
 models/
@@ -80,6 +83,16 @@ models/
 /output/
 *.wav
 *.mp3
+
+# Local tool artifacts that must never be committed
+telemetry-id
+.playwright-mcp/
+*.tsbuildinfo
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
 
 # Temporary
 tmp/

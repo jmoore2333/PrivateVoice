@@ -38,7 +38,7 @@ vi.mock('$lib/audio/wavesurfer', async (importOriginal) => {
     ...actual,
     createWaveSurfer: vi.fn(() => ({
       on: vi.fn(),
-      load: vi.fn(),
+      load: vi.fn(() => Promise.resolve()),
       play: vi.fn(),
       pause: vi.fn(),
       stop: vi.fn(),

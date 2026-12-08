@@ -151,4 +151,57 @@ describe('Debug Store', () => {
     expect(debugStore.state.systemInfo).toBeNull();
     expect(debugStore.state.systemInfoError).toBe('Server not available');
   });
+
+  it('refreshing replaces the log instead of appending the same lines again', async () => {
+    const { debugStore } = await import('./debugStore.svelte');
+    const { ttsClient } = await import('$lib/api/ttsClient');
+    const lines = [
+      { level: 'INFO', message: 'one', timestamp: 't1' },
+      { level: 'INFO', message: 'two', timestamp: 't2' },
+    ];
+    vi.mocked(ttsClient.getLogs).mockResolvedValue(lines);
+
+    await debugStore.fetchLogs();
+    await debugStore.fetchLogs();
+    await debugStore.fetchLogs();
+
+    expect(debugStore.state.logs.map((l) => l.message)).toEqual(['one', 'two']);
+  });
+
+  it('inside the app, refresh reads the shell buffer that the live events come from', async () => {
+    const invoke = vi.fn().mockResolvedValue([
+      { level: 'INFO', message: '[10:00:00] INFO - ready', timestamp: 't' },
+    ]);
+    vi.doMock('@tauri-apps/api/core', () => ({ invoke }));
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    try {
+      const { debugStore } = await import('./debugStore.svelte');
+      const { ttsClient } = await import('$lib/api/ttsClient');
+      debugStore.addLog({ level: 'INFO', message: '[10:00:00] INFO - ready', timestamp: 't' });
+
+      await debugStore.fetchLogs(50);
+
+      expect(invoke).toHaveBeenCalledWith('get_sidecar_logs', { count: 50 });
+      expect(ttsClient.getLogs).not.toHaveBeenCalled();
+      expect(debugStore.state.logs).toHaveLength(1);
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+      vi.doUnmock('@tauri-apps/api/core');
+    }
+  });
+
+  it('hides what the user typed in server log lines', async () => {
+    const { debugStore, redactUserText } = await import('./debugStore.svelte');
+
+    expect(
+      redactUserText('Generating custom voice: speaker=Ryan, lang=English, fmt=wav, text=My secret...')
+    ).toBe('Generating custom voice: speaker=Ryan, lang=English, fmt=wav, text=[hidden]');
+    expect(redactUserText('Generating voice design: lang=English, fmt=wav, desc=A calm old man...')).toBe(
+      'Generating voice design: lang=English, fmt=wav, desc=[hidden]'
+    );
+    expect(redactUserText('Model loaded in 3.2s')).toBe('Model loaded in 3.2s');
+
+    debugStore.addLog({ level: 'INFO', message: 'Transcription complete: lang=en, text=hello there...', timestamp: 't' });
+    expect(debugStore.state.logs[0].message).toBe('Transcription complete: lang=en, text=[hidden]');
+  });
 });

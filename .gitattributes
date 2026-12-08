@@ -1,6 +1,9 @@
-# The dependency-integrity gate hashes python/requirements.txt and compares it
-# against a hash recorded on LF. A CRLF checkout on Windows changes the bytes
-# and the gate fails, so pin the manifest (and the scripts that read it) to LF.
-python/requirements.txt   text eol=lf
-python/requirements.sha256 text eol=lf
+# The Python runtime lock and the uv checksum manifest are read by scripts on
+# every platform; keep them LF so a Windows checkout produces the same bytes.
+python/uv.lock            text eol=lf
+python/pyproject.toml     text eol=lf
+python/.python-version    text eol=lf
+scripts/uv-version.txt    text eol=lf
+scripts/uv-checksums.txt  text eol=lf
+*.whl                     binary
 *.sh                      text eol=lf

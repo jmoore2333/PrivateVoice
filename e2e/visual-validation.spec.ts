@@ -56,6 +56,8 @@ async function setupMocks(page: Page, mockState: MockServerState = {
         if (cmd === 'detect_gpu') {
           return JSON.stringify({ target: 'mps', display: 'Apple Silicon (MPS)' });
         }
+        // The shell has verified that the listener on the port is our sidecar.
+        if (cmd === 'is_tts_server_verified') return true;
         return Promise.resolve();
       },
       transformCallback: () => 0,

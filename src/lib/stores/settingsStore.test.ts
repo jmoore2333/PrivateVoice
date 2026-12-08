@@ -47,7 +47,7 @@ describe('Settings Store', () => {
     // WAV export controls
     expect(settingsStore.state.wavSampleRate).toBeNull();
     expect(settingsStore.state.wavBitDepth).toBe(16);
-    expect(settingsStore.state.wavChannels).toBe(1);
+    expect(settingsStore.state.mp3Bitrate).toBe(192);
 
     // Verify onboarding not completed by default
     expect(settingsStore.state.hasCompletedOnboarding).toBe(false);
@@ -121,11 +121,30 @@ describe('Settings Store', () => {
     // Reset
     settingsStore.resetToDefaults();
 
-    // Verify back to defaults
+    // Verify back to defaults; onboarding is not re-run by a reset
     expect(settingsStore.state.defaultModel).toBe('0.6b');
-    expect(settingsStore.state.hasCompletedOnboarding).toBe(false);
+    expect(settingsStore.state.hasCompletedOnboarding).toBe(true);
     expect(settingsStore.state.autoLoadModel).toBe(true);
     expect(settingsStore.state.stableCustomVoiceLeadIn).toBe(true);
     expect(settingsStore.state.stableVoiceDesignLeadIn).toBe(true);
+  });
+
+  it('Theme=Light applies the light colours even when the OS is dark', async () => {
+    vi.resetModules();
+    const matchMedia = vi.fn(() => ({ matches: true, addEventListener: vi.fn() }));
+    Object.defineProperty(window, 'matchMedia', { value: matchMedia, configurable: true });
+    const { settingsStore } = await import('./settingsStore.svelte');
+    const root = document.documentElement;
+
+    settingsStore.updateSetting('theme', 'light');
+    expect(root.classList.contains('light')).toBe(true);
+    expect(root.classList.contains('dark')).toBe(false);
+
+    settingsStore.updateSetting('theme', 'system');
+    expect(root.classList.contains('dark')).toBe(true);
+    expect(root.classList.contains('light')).toBe(false);
+
+    settingsStore.updateSetting('theme', 'dark');
+    expect(root.classList.contains('dark')).toBe(true);
   });
 });

@@ -158,9 +158,10 @@ test.describe('2. Custom Voice Generation', () => {
 
     // Wait for audio output — the output panel should show waveform or audio player
     // After mock response returns, there should be an audio element or download button
-    await expect(page.getByRole('button', { name: /export|download|save/i }).or(
-      page.locator('audio')
-    ).first()).toBeVisible({ timeout: 10000 });
+    // (The mocked WAV used to be passed to route.fulfill as a bare Uint8Array,
+    // which Playwright never sent; the old assertion still passed on an
+    // unrelated "Save" button.)
+    await expect(page.getByRole('button', { name: 'Regenerate' })).toBeVisible({ timeout: 10000 });
   });
 
   test('style instruction presets are visible', async ({ page }) => {

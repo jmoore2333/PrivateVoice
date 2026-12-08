@@ -6,25 +6,38 @@ on:
   pull_request:
     branches: [main]
 
+# Least privilege: every job here only needs to read the repository.
+permissions:
+  contents: read
+
+# A newer push to the same PR makes the older run pointless. Runs on main are
+# never cancelled so every merge keeps its own result.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   lint-and-typecheck:
     name: Lint & Type Check
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version: 24
           cache: 'pnpm'
 
       - name: Install dependencies
-        run: pnpm install
+        run: pnpm install --frozen-lockfile
 
       - name: Sync SvelteKit
         run: pnpm exec svelte-kit sync
@@ -32,24 +45,32 @@ jobs:
       - name: Run lint and type check
         run: pnpm check
 
+      # The `~` pins in src-tauri/Cargo.toml hold the tauri 2.11 line; each needs
+      # a Dependabot ignore entry or the weekly cargo group crosses it.
+      - name: Check Dependabot ignores cover the Cargo.toml pins
+        run: bash scripts/check-dependabot-pins.sh
+
   unit-tests:
     name: Unit Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version: 24
           cache: 'pnpm'
 
       - name: Install dependencies
-        run: pnpm install
+        run: pnpm install --frozen-lockfile
 
       - name: Sync SvelteKit
         run: pnpm exec svelte-kit sync
@@ -57,22 +78,45 @@ jobs:
       - name: Run unit tests with coverage
         run: pnpm test:coverage
 
-      - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v4
-        continue-on-error: true
+      # Coverage is kept as a workflow artifact. It is deliberately not sent to a
+      # third-party service: the project has no Codecov token configured, and
+      # nothing about this repository's tests needs to leave GitHub.
+      - name: Upload coverage report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
         with:
-          files: ./coverage/lcov.info
-          fail_ci_if_error: false
+          name: coverage-report
+          path: coverage/
+          if-no-files-found: ignore
+          retention-days: 7
 
+  # The sidecar supervision, orphan reclaim and installer code is heavily
+  # platform-specific (Windows-only cfg blocks in lib.rs, setup.rs, gpu.rs and
+  # paths.rs), so the Rust tests and a full compile check run on all three
+  # desktop platforms instead of Linux alone.
   rust-tests:
-    name: Rust Tests
-    runs-on: ubuntu-latest
+    name: Rust (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: Linux
+          - os: windows-latest
+            label: Windows
+          - os: macos-latest
+            label: macOS
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Tauri's Linux build needs webkit2gtk and its build-time deps.
       - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -81,37 +125,53 @@ jobs:
             libayatana-appindicator3-dev
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable (branch tip, 2026-11-15)
+        with:
+          toolchain: stable
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
 
-      # tauri.conf.json declares resources/uv*, resources/tts_server/**/* and
-      # resources/requirements.txt as bundle resources, and the Tauri build
-      # script fails the whole compile if a glob matches nothing:
-      #   glob pattern resources/uv* path not found or didn't match any files
-      # Those are generated at build time and untracked, so a clean checkout has
-      # none of them. Stage them the same way scripts/build-release.sh does.
+      # tauri.conf.json bundles resources/uv*, resources/tts_server/**/* and
+      # resources/runtime/**/*, and the Tauri build script fails the compile if
+      # a glob matches nothing. Stage them with the release script: it also
+      # fails when python/uv.lock is stale against pyproject.toml.
       - name: Stage bundle resources
-        run: |
-          bash scripts/download-uv.sh
-          cp -r python/tts_server src-tauri/resources/tts_server
-          cp python/requirements.txt src-tauri/resources/requirements.txt
+        shell: bash
+        run: bash scripts/stage-resources.sh
+
+      # release.yml's "Collect installers" step only runs on a tag. Exercise it
+      # here on every OS, including Git Bash + the native jq.exe on Windows.
+      - name: Test release installer collection
+        shell: bash
+        run: bash scripts/test-collect-installers.sh
 
       - name: Run Rust unit tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+      - name: Build check (all targets)
+        run: cargo check --locked --all-targets --manifest-path src-tauri/Cargo.toml
+
+      # The optional test-automation bridge is a dev-only cargo feature; make sure
+      # it still compiles (macOS only, where the privatevoice-control plugin runs).
+      - name: Build check (mcp-bridge feature)
+        if: runner.os == 'macOS'
+        run: cargo check --locked --features mcp-bridge --manifest-path src-tauri/Cargo.toml
 
   python-tests:
     name: Python Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
 
@@ -122,72 +182,107 @@ jobs:
       # at route-definition time, so the job would die during collection.
       # Verified in a clean venv: this exact list runs all 100 tests green.
       - name: Install test dependencies
-        run: python -m pip install pytest fastapi httpx pydantic python-multipart
+        run: python -m pip install pytest fastapi httpx pydantic python-multipart uvicorn
 
       - name: Run backend tests
         run: python -m pytest tests/ -q
         working-directory: python
 
+  # Tests for the dev-only privatevoice-control MCP server (token handling,
+  # sandboxed output paths, launch validation, exact-match process kill). The
+  # tool is macOS-only and its lock is resolved for macOS only, so this runs on a
+  # macOS runner. The multi-GB ML wheels are skipped: the tests never import them.
+  mcp-server-tests:
+    name: MCP Server Tests
+    runs-on: macos-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: privatevoice-control/mcp-server
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+
+      - name: Install test dependencies
+        run: uv sync --frozen --no-install-package mlx-whisper --no-install-package torch
+
+      - name: Run MCP server tests
+        run: uv run --no-sync pytest -q
+
   e2e-tests:
     name: E2E Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version: 24
           cache: 'pnpm'
 
       - name: Install dependencies
-        run: pnpm install
+        run: pnpm install --frozen-lockfile
 
       - name: Sync SvelteKit
         run: pnpm exec svelte-kit sync
 
       - name: Install Playwright Chromium
-        run: npx playwright install --with-deps chromium
+        run: pnpm exec playwright install --with-deps chromium
 
       - name: Run E2E tests
         run: pnpm test:e2e
 
       - name: Upload Playwright report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: playwright-report
           path: playwright-report/
+          if-no-files-found: ignore
           retention-days: 7
 
   build:
     name: Build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version: 24
           cache: 'pnpm'
 
       - name: Install dependencies
-        run: pnpm install
+        run: pnpm install --frozen-lockfile
 
       - name: Sync SvelteKit
         run: pnpm exec svelte-kit sync
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
 

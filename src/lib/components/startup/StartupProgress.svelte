@@ -13,6 +13,7 @@
 
   const phaseLabels: Record<StartupPhase, string> = {
     initializing: "Initializing",
+    "setup-cleaning": "Removing Old Runtime",
     "setup-detecting-hardware": "Detecting Hardware",
     "setup-checking-disk": "Checking Disk Space",
     "setup-copying-source": "Copying Files",
@@ -20,10 +21,12 @@
     "setup-creating-venv": "Creating Environment",
     "setup-installing-deps": "Installing Dependencies",
     "setup-verifying": "Verifying Setup",
+    "setup-finishing": "Finishing Setup",
     "setup-complete": "Setup Complete",
     "starting-server": "Starting Server",
     "checking-models": "Checking Models",
     downloading: "Downloading",
+    "downloading-model": "Downloading Model",
     "loading-model": "Loading Model",
     ready: "Ready",
     error: "Error",

@@ -47,13 +47,13 @@
 
   $effect(() => {
     if (showDetails) {
-      debugStore.fetchLogs(200, false);
+      debugStore.fetchLogs(200);
       if (!debugStore.state.systemInfo && !debugStore.state.isLoadingSystemInfo) {
         debugStore.fetchSystemInfo();
       }
       if (!logsInterval) {
         logsInterval = setInterval(() => {
-          debugStore.fetchLogs(200, false);
+          debugStore.fetchLogs(200);
         }, 2000);
       }
     } else if (logsInterval) {

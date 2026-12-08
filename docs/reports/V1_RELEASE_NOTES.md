@@ -1,5 +1,7 @@
 # PrivateVoice v1.0.0 Release Notes
 
+> **Historical (v1.0.0).** Platform statements here are out of date: Intel Macs are no longer supported, and only macOS on Apple Silicon is tested. See the [README](../../README.md#platform-support) and [CHANGELOG](../../CHANGELOG.md).
+
 **Release Date:** February 2026
 **Platform:** macOS 12.3+ (Apple Silicon primary, Intel CPU fallback)
 
@@ -79,7 +81,7 @@ Intel Macs are supported with CPU-only inference (slower).
 
 ## API
 
-REST API on `http://127.0.0.1:8765` with 16 endpoints. See [docs/API_REFERENCE.md](docs/API_REFERENCE.md) for full documentation.
+REST API on `http://127.0.0.1:8765` with 16 endpoints. See [docs/API_REFERENCE.md](../API_REFERENCE.md) for full documentation.
 
 ## Tech Stack
 

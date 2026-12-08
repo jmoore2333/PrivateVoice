@@ -18,9 +18,11 @@ Complete guide for testing, running, and releasing PrivateVoice (formerly Qwen3-
 
 ```bash
 # Clone and install
-git clone https://github.com/jmoore/PrivateVoice.git
+git clone https://github.com/jmoore2333/PrivateVoice.git
 cd PrivateVoice
 pnpm install
+pnpm exec svelte-kit sync
+(cd python && uv sync)       # macOS; Windows/Linux: uv sync --extra cpu
 
 # Run tests
 pnpm test:run
@@ -37,26 +39,29 @@ pnpm tauri dev
 
 | Tool | Version | Install Command |
 |------|---------|-----------------|
-| Node.js | 20+ | `brew install node` |
-| pnpm | 8+ | `brew install pnpm` |
-| Rust | Latest | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh` |
-| Python | 3.11+ | `brew install python@3.11` |
-| Tauri CLI | 2.x | `cargo install tauri-cli` |
-| sox | Latest | `brew install sox` |
+| Node.js | 22.12+ (CI uses 24) | `brew install node` |
+| pnpm | 11.21.0 (`packageManager` in package.json) | `corepack enable` or `brew install pnpm` |
+| Rust | stable | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh` |
+| uv | 0.13.12 (`scripts/uv-version.txt`) | see https://docs.astral.sh/uv/ |
+
+The Tauri CLI comes from the `@tauri-apps/cli` dev dependency (`pnpm tauri ...`); no `cargo install` is needed. uv installs the pinned Python (3.11.18, `python/.python-version`) itself. The SoX binary is optional; without it the sidecar logs a harmless "SoX not found" message.
 
 ### Install Dependencies
 
 ```bash
 # Frontend dependencies
-pnpm install
+pnpm install --frozen-lockfile
+pnpm exec svelte-kit sync        # once per fresh checkout, or Vitest cannot find .svelte-kit/tsconfig.json
 
-# Python environment (for development only - not needed for release builds)
+# Python environment: creates python/.venv from python/uv.lock (used by `pnpm tauri dev`)
 cd python
-python3.11 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+uv sync                          # macOS (MPS)
+# uv sync --extra cpu            # Windows/Linux, CPU-only torch
+# uv sync --extra cu132          # or cu126 / rocm for a GPU
 cd ..
 ```
+
+Python dependencies are declared in `python/pyproject.toml` and locked in `python/uv.lock`. After changing `pyproject.toml`, run `uv lock` in `python/` with uv 0.13.12 and commit `uv.lock`; staging and CI run `uv lock --check` and fail on a stale lock.
 
 ---
 
@@ -85,10 +90,9 @@ Runs just the Svelte frontend at `http://localhost:1420`. Useful for UI developm
 For debugging the Python backend separately:
 
 ```bash
-# Terminal 1: Start Python server
+# Terminal 1: Start Python server (dev mode: no token required, /docs enabled)
 cd python
-source .venv/bin/activate
-python -m tts_server.main
+TTS_SERVER_DEV=1 .venv/bin/python -m tts_server.main
 
 # Terminal 2: Start frontend
 pnpm dev
@@ -99,7 +103,7 @@ pnpm tauri dev
 
 ### API Testing
 
-Test the Python server directly:
+Test a Python server you started by hand in dev mode (`TTS_SERVER_DEV=1`, no `TTS_ACCESS_TOKEN`). The engine started by the app requires a per-launch `X-API-Key` token that scripts cannot obtain. See [API_REFERENCE.md](API_REFERENCE.md).
 
 ```bash
 # Health check
@@ -142,36 +146,48 @@ pnpm test:all
 
 # Or manually:
 pnpm check          # Type checking
-pnpm test:run       # Unit tests (216 tests)
-pnpm test:e2e       # E2E tests (90 tests, requires dev server)
+pnpm test:run       # Unit tests (397 tests)
+pnpm test:e2e       # E2E tests (127 tests; Playwright starts the dev server)
+cd python && uv run pytest tests/                    # Python backend tests
+cargo test --manifest-path src-tauri/Cargo.toml      # Rust tests (stage resources first)
 ```
+
+Get current counts with `pnpm exec playwright test --list`, `pnpm test:run`, `uv run pytest --collect-only -q` and `cargo test`.
 
 ### Test Structure
 
-**216 unit tests** across stores, components, API client, and audio modules:
+**397 unit tests** in 21 files across stores, components, API client, actions, utils and audio modules:
 
 ```
 src/
 ├── lib/
 │   ├── stores/          # Store tests (appStore, ttsStore, settingsStore, libraryStore, etc.)
 │   ├── components/      # Component tests (layout, input, output, library, settings, etc.)
-│   ├── api/             # API client tests (ttsClient)
+│   ├── api/             # API client and sidecar verification tests
+│   ├── actions/         # modalDialog
+│   ├── hooks/           # keyboard shortcuts
+│   ├── utils/           # exportFile
 │   └── audio/           # Audio utility tests (wavesurfer)
 ```
 
-**90 E2E tests** across 4 Playwright spec files:
+**127 E2E tests** across 7 Playwright spec files (shared mocks in `e2e/helpers.ts`; specs never import each other):
 
 ```
 e2e/
+├── batch-settings.spec.ts       # 11 tests - Batch voice settings, file pre-flight, capability docs
+├── engine.spec.ts               # 10 tests - Auto-load, download progress, engine banner, sidecar verification
 ├── example.spec.ts              #  8 tests - Basic app loading and navigation
-├── library.spec.ts              # 14 tests - Library save, search, tabs, persistence
-├── production.spec.ts           # 34 tests - Startup, generation, modes, settings, debug
-└── visual-validation.spec.ts    # 34 tests - Module visibility, mode switching, visual checks
+├── keyboard.spec.ts             #  6 tests - Shortcuts, modal dialogs, debug console
+├── library.spec.ts              # 23 tests - Library save, search, tabs, persistence, actions
+├── production.spec.ts           # 36 tests - Startup, generation, modes, settings, debug
+└── visual-validation.spec.ts    # 33 tests - Module visibility, mode switching, visual checks
 ```
 
-**37 Python backend tests** in `python/tests/`.
+Set `PLAYWRIGHT_PORT` to run E2E on another port while a dev server from another checkout is running.
 
-**343 automated tests total** (216 unit + 90 E2E + 37 Python).
+**232 Python backend tests** in `python/tests/` (plus 2 opt-in tests skipped by default).
+
+**90 Rust unit tests** (`cargo test` on macOS), plus the ignored first-run install test in `src-tauri/tests/runtime_install.rs`.
 
 ### Writing Tests
 
@@ -214,49 +230,56 @@ open coverage/index.html
 
 Coverage output locations:
 - `coverage/` - HTML report
-- `coverage/lcov.info` - LCOV format for CI tools
+- `coverage/lcov.info` - LCOV format (CI uploads the report as a workflow artifact)
 
 ---
 
 ## Building for Release
 
+There is no PyInstaller sidecar. The installer ships the Tauri app, the pinned `uv` binary, the Python source of `tts_server/`, and hash-locked dependency files; Python and the dependencies are installed into the user's app data folder on first launch.
+
 ### Full Release Build
 
-The easiest way to build a distributable app:
-
 ```bash
-./scripts/build-release.sh
+./scripts/build-release.sh          # macOS / Linux (also Git Bash on Windows)
+.\scripts\build-release.ps1         # Windows PowerShell
 ```
 
-This script:
-1. Builds the Python sidecar using PyInstaller (~266MB binary)
-2. Installs frontend dependencies
-3. Builds the Tauri application
-4. Creates both `.app` bundle and `.dmg` installer
+The script:
+1. Runs `scripts/stage-resources.sh` for this machine's target: downloads the pinned `uv` and checks its SHA-256 against `scripts/uv-checksums.txt`, copies the git-tracked files of `python/tts_server/` (no bytecode), runs `uv lock --check`, and exports one `runtime/pylock.<variant>.toml` per torch variant plus `runtime/vendor/*.whl`, all into `src-tauri/resources/`
+2. Installs frontend dependencies (`pnpm install --frozen-lockfile`)
+3. Builds the Tauri application (`.app` + `.dmg` on macOS)
+
+`build.rs` refuses a release build whose staged files are stale, staged for another target, or whose `uv` does not match `scripts/uv-version.txt` and `scripts/uv-checksums.txt`. After any change under `python/`, or a uv bump, re-run the staging script. Git-ignored files under `python/tts_server` other than bytecode and dotfiles (for example `*.log`) make staging fail; delete them.
 
 ### Step-by-Step Build
 
-If you need more control:
-
 ```bash
-# Step 1: Build Python sidecar
-./python/build_sidecar.sh
-
-# Step 2: Verify sidecar exists
-ls -la src-tauri/binaries/tts-server-*
-
-# Step 3: Build Tauri app
+./scripts/stage-resources.sh        # or: .\scripts\stage-resources.ps1 [-Target <triple>]
 pnpm tauri build
 ```
+
+### Checks for runtime changes
+
+```bash
+./scripts/check-runtime-locks.sh    # dry-run every torch variant on every target, HEAD every PyTorch wheel (network)
+./scripts/build-vendored-sox.sh     # python/vendor/sox wheel must rebuild byte-for-byte from the PyPI sdist
+
+# Real first-run install into a temporary app-data folder (downloads CPython and the dependencies)
+./scripts/stage-resources.sh && PRIVATEVOICE_FORCE_TORCH_VARIANT=cpu \
+  cargo test --manifest-path src-tauri/Cargo.toml --test runtime_install -- --ignored --nocapture
+```
+
+`.github/workflows/runtime-install.yml` runs the install test on macOS, Windows and Linux, and weekly.
 
 ### Build Outputs
 
 ```
 src-tauri/target/release/bundle/
 ├── macos/
-│   └── PrivateVoice.app        # ~253MB app bundle
+│   └── PrivateVoice.app
 └── dmg/
-    └── PrivateVoice_1.0.0_aarch64.dmg  # ~256MB installer
+    └── PrivateVoice_<version>_aarch64.dmg   # tens of MB; Python and models download on first launch
 ```
 
 ### Testing the Built App
@@ -269,6 +292,8 @@ open src-tauri/target/release/bundle/macos/PrivateVoice.app
 open src-tauri/target/release/bundle/dmg/PrivateVoice_*.dmg
 ```
 
+To start the first-run setup again, delete `~/Library/Application Support/com.privatevoice.desktop/python_env` except `huggingface/` (or use Settings > Environment > Full rebuild).
+
 ---
 
 ## Release Checklist
@@ -277,6 +302,8 @@ open src-tauri/target/release/bundle/dmg/PrivateVoice_*.dmg
 
 - [ ] All tests pass: `pnpm test:all`
 - [ ] Type checking passes: `pnpm check`
+- [ ] Rust tests pass: `cargo test --manifest-path src-tauri/Cargo.toml`
+- [ ] Python tests pass: `cd python && uv run pytest tests/`
 - [ ] App builds successfully: `./scripts/build-release.sh`
 - [ ] Test app launch from fresh DMG
 - [ ] Verify all three TTS modes work
@@ -290,7 +317,9 @@ open src-tauri/target/release/bundle/dmg/PrivateVoice_*.dmg
 2. Update version in `src-tauri/tauri.conf.json`
 3. Update version in `src-tauri/Cargo.toml`
 4. Update version in `python/tts_server/__init__.py`
-5. Commit: `git commit -m "chore: bump version to X.Y.Z"`
+5. Run `cargo update -p privatevoice --offline --manifest-path src-tauri/Cargo.toml` so `src-tauri/Cargo.lock` carries the new version (the `--locked` CI steps and the release tag check fail otherwise)
+6. Commit: `git commit -m "chore: bump version to X.Y.Z"`
+7. Add a `CHANGELOG.md` entry
 
 ### Build Release Artifacts
 
@@ -304,34 +333,19 @@ rm -rf src-tauri/target/release/bundle
 # Note the output paths
 ```
 
-### Code Signing (macOS)
+### Code Signing
 
-For distribution outside the App Store:
-
-```bash
-# Sign the app (requires Apple Developer certificate)
-codesign --deep --force --verify --verbose \
-  --sign "Developer ID Application: Your Name (TEAM_ID)" \
-  src-tauri/target/release/bundle/macos/PrivateVoice.app
-
-# Notarize the app
-xcrun notarytool submit \
-  src-tauri/target/release/bundle/dmg/PrivateVoice_*.dmg \
-  --apple-id "your@email.com" \
-  --team-id "TEAM_ID" \
-  --password "app-specific-password" \
-  --wait
-
-# Staple the notarization
-xcrun stapler staple src-tauri/target/release/bundle/macos/PrivateVoice.app
-```
+Current releases are **not** signed with an Apple Developer ID, not notarized, and the Windows installer is not code-signed. Users are told how to get past Gatekeeper and SmartScreen and how to verify downloads (`SHA256SUMS.txt` and `gh attestation verify`) in the README. If signing is added later, update the README install notes.
 
 ### Create GitHub Release
 
-1. Tag the release: `git tag v1.0.0 && git push --tags`
-2. Create release on GitHub
-3. Upload DMG as release asset
-4. Write release notes
+Releases are built by `.github/workflows/release.yml`:
+
+1. Merge to `main`, then tag: `git tag vX.Y.Z && git push origin vX.Y.Z` (or run the workflow by hand with an existing tag)
+2. The `validate` job checks that the tag is `v<major>.<minor>.<patch>[-suffix]`, is on `main`, matches the four version files and `Cargo.lock`, and has no published release
+3. Build jobs produce the macOS Apple Silicon `.dmg` and `.app.tar.gz`, the Windows NSIS `-setup.exe`, and Linux `.deb`/`.rpm`/`.AppImage`
+4. The `release` job writes `SHA256SUMS.txt`, attests every asset (GitHub build provenance), and uploads everything to a **draft** release
+5. Write the release notes (from `CHANGELOG.md`, including which platforms were actually tested) and publish the draft by hand
 
 ---
 
@@ -341,19 +355,23 @@ xcrun stapler staple src-tauri/target/release/bundle/macos/PrivateVoice.app
 
 **"Python server not starting"**
 
-The Python sidecar takes ~60 seconds on first launch while PyInstaller extracts the bundled Python environment. Check the debug console (bottom-right button) for logs.
+In a release build, the first launch installs Python and the dependencies with uv, which takes several minutes. The loading screen shows the phase; the Debug console (the `</>` button at the bottom right) shows the logs. If setup fails, use Settings > Environment > Repair or Full rebuild (applied at the next launch). In dev, check that `python/.venv` exists (`cd python && uv sync`).
+
+**"Port 8765 is in use"**
+
+The app falls back to the first free port in 8766-8770. A leftover release sidecar is reclaimed automatically. Dev sidecars (from `python/.venv`) exit when their parent app dies; if one survives, run `kill $(lsof -tiTCP:8765 -sTCP:LISTEN)`.
 
 **"Model download stuck"**
 
-Models are downloaded from HuggingFace Hub on first use:
-- 0.6B model: ~1.2GB
-- 1.7B model: ~3.4GB
+Models are downloaded from Hugging Face on first use, at pinned commits:
+- 0.6B models: ~2.5 GB
+- 1.7B models: ~4.5 GB
 
-Check your internet connection and disk space. Models are cached in `~/.cache/huggingface/`.
+Check your internet connection and disk space. Models are cached in `python_env/huggingface` in the app data folder (macOS: `~/Library/Application Support/com.privatevoice.desktop/python_env/huggingface`).
 
 **"MPS device not available"**
 
-Ensure you're on Apple Silicon (M1/M2/M3/M4) with macOS 12.3+. Intel Macs fall back to CPU inference.
+PrivateVoice needs Apple Silicon and macOS 14 or later. Intel Macs are not supported.
 
 **"Tests failing with module errors"**
 
@@ -375,27 +393,16 @@ pnpm dev
 pnpm test:e2e
 ```
 
-**"Build fails on sidecar"**
+**"Release build fails in build.rs"**
 
-```bash
-# Ensure Python venv is set up
-cd python
-python3.11 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-pip install pyinstaller
-cd ..
-
-# Retry build
-./python/build_sidecar.sh
-```
+The staged resources are stale or for another target. Re-run `./scripts/stage-resources.sh` (or `build-release.sh`). If `uv lock --check` fails, run `uv lock` in `python/` with uv 0.13.12 and commit `uv.lock`.
 
 ### Debug Mode
 
 Enable verbose logging:
 
-1. Click the debug button (bottom-right corner)
-2. View real-time sidecar logs
+1. Open the Debug console (the `</>` button at the bottom right of the window)
+2. View real-time sidecar logs (user text is never logged)
 3. Filter by log level if needed
 
 ### Memory Issues
@@ -403,7 +410,7 @@ Enable verbose logging:
 The app requires significant memory:
 - 0.6B model: ~8GB RAM
 - 1.7B model: ~12GB RAM
-- Recommended: 16GB+ Mac
+- Recommended: 16 GB+ RAM
 
 If you experience crashes, try the smaller 0.6B model.
 
@@ -411,14 +418,17 @@ If you experience crashes, try the smaller 0.6B model.
 
 ## Continuous Integration
 
-The project uses GitHub Actions for CI. On every push/PR to main:
+`.github/workflows/ci.yml` runs on pushes and pull requests to `main` (actions pinned to commit SHAs, read-only token):
 
-1. **lint-and-typecheck**: Runs `pnpm check`
-2. **unit-tests**: Runs `pnpm test:coverage`
-3. **e2e-tests**: Runs `pnpm test:e2e` with Playwright
-4. **build**: Verifies `pnpm build` succeeds
+1. **lint-and-typecheck**: `pnpm check`, plus `scripts/check-dependabot-pins.sh`
+2. **unit-tests**: `pnpm test:coverage` (coverage uploaded as an artifact)
+3. **rust-tests** (Linux, Windows, macOS): stage resources, `scripts/test-collect-installers.sh`, `cargo test`, `cargo check --locked --all-targets` (and the `mcp-bridge` feature on macOS)
+4. **python-tests** (Linux): backend pytest
+5. **mcp-server-tests** (macOS): `privatevoice-control` MCP server tests
+6. **e2e-tests**: `pnpm test:e2e` with Playwright Chromium
+7. **build**: verifies `pnpm build` succeeds
 
-See `.github/workflows/ci.yml` for the full configuration.
+`.github/workflows/runtime-install.yml` runs the real first-run install test on all three OSes and weekly; `release.yml` builds draft releases (see above).
 
 ### Pre-commit Hooks
 
@@ -442,13 +452,14 @@ PrivateVoice
 │
 ├── Desktop Shell (Tauri 2)
 │   ├── Window management
-│   ├── Sidecar process control
+│   ├── Sidecar process control (lib.rs, sidecar_proc.rs)
+│   ├── First-run installer (env_manager/)
 │   └── Native file access
 │
 └── TTS Backend (Python + FastAPI)
     ├── Qwen3-TTS inference
     ├── MPS optimization (Apple Silicon)
-    └── HuggingFace model management
+    └── Pinned Hugging Face models (model_registry.py)
 ```
 
 ### Key Files
@@ -460,4 +471,9 @@ PrivateVoice
 | `src/lib/api/ttsClient.ts` | HTTP client for Python backend |
 | `python/tts_server/main.py` | FastAPI server |
 | `python/tts_server/inference.py` | TTS model wrapper |
-| `src-tauri/src/lib.rs` | Sidecar management |
+| `python/tts_server/model_registry.py` | Pinned model commits and file hashes |
+| `python/tts_server/operations.py` | Model gate (one heavy task at a time, cancel) |
+| `src-tauri/src/lib.rs` | Sidecar management, Tauri commands |
+| `src-tauri/src/sidecar_proc.rs` | Ports, orphan detection, process cleanup |
+| `src-tauri/src/env_manager/` | First-run runtime install, repair, GPU detection |
+| `python/pyproject.toml`, `python/uv.lock` | Python dependencies and lock |

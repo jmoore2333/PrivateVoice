@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 from pathlib import Path
 
@@ -20,8 +21,25 @@ DEFAULT_MODEL = "large"
 
 
 def resolve_whisper_model(model: str) -> str:
-    """Resolve a shorthand name (e.g. 'large') to a full HuggingFace repo ID."""
-    return WHISPER_MODELS.get(model, model)
+    """Resolve a shorthand name (e.g. 'large') to a full HuggingFace repo ID.
+
+    Only the shorthands in WHISPER_MODELS are accepted. Any other value would make
+    mlx-whisper download and load an arbitrary repository from the Hugging Face Hub
+    on the caller's say-so, so it is refused unless the person running the server
+    opted in with PRIVATEVOICE_MCP_ALLOW_CUSTOM_WHISPER=1.
+    """
+    if model in WHISPER_MODELS:
+        return WHISPER_MODELS[model]
+    if os.environ.get("PRIVATEVOICE_MCP_ALLOW_CUSTOM_WHISPER", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }:
+        return model
+    raise ValueError(
+        f"Unknown whisper model {model!r}. Use one of {sorted(WHISPER_MODELS)}, or start the "
+        "server with PRIVATEVOICE_MCP_ALLOW_CUSTOM_WHISPER=1 to allow other repository IDs."
+    )
 
 
 class SpeechVerifier:
@@ -41,7 +59,10 @@ class SpeechVerifier:
             return {"error": f"Audio file not found: {audio_path}"}
 
         # Resolve shorthand → full repo ID
-        resolved_model = resolve_whisper_model(model)
+        try:
+            resolved_model = resolve_whisper_model(model)
+        except ValueError as exc:
+            return {"error": str(exc)}
 
         # Run transcription in a thread pool (mlx-whisper is CPU/GPU bound)
         loop = asyncio.get_event_loop()

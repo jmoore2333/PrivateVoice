@@ -1,5 +1,9 @@
 # Cross-Platform Build Status & Tracking
 
+> **Current status (v1.0.5):** macOS 14+ on Apple Silicon is the only platform the maintainer tests. Windows x64 and Linux x64 (.deb/.rpm/AppImage) builds are published by CI but untested by the maintainer. Intel Macs are not supported. Apple Silicon (MPS) is the only tested GPU path; NVIDIA CUDA and AMD ROCm are untested. See the [README](../README.md#platform-support).
+>
+> The rest of this page is a **historical record** from February 2026 (pre-1.0.5 installer: `requirements.txt`, cu121/cu124 wheels, Intel XPU). The runtime is now installed from hash-locked `pylock` exports of `python/uv.lock`; see [DEVELOPMENT.md](DEVELOPMENT.md#building-for-release).
+
 Last updated: 2026-02-11 (branch: `claude/fix-crossplatform-setup-AAIjb`)
 
 ## Architecture: Deferred Dependency Installer
@@ -197,4 +201,4 @@ pnpm tauri build
 | `scripts/download-uv.ps1` / `.sh` | Download platform-specific uv binary |
 | `scripts/build-release.ps1` / `.sh` | Full release build scripts |
 | `src-tauri/resources/` | Staged build resources (gitignored except .gitkeep) |
-| `docs/handovers/deferred-installer.md` | Full architecture handover document |
+| `docs/legacy/handovers/deferred-installer.md` | Full architecture handover document |

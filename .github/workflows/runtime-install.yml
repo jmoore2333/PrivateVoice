@@ -1,0 +1,131 @@
+name: Runtime install
+
+# Exercises the real first-run installer (src-tauri/src/env_manager) on every
+# shipped platform: stage the bundle resources, then install CPython and the
+# hash-locked dependency set into a temporary app-data directory and import
+# the server. Also checks that every GPU variant's lock still resolves and
+# that every PyTorch-hosted wheel it pins is still downloadable, without
+# installing the multi-GB CUDA/ROCm wheels.
+#
+# Runs on changes to the runtime definition or installer, weekly (PyTorch
+# indexes and PyPI change underneath a lock), and on demand.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'python/pyproject.toml'
+      - 'python/uv.lock'
+      - 'python/.python-version'
+      - 'python/vendor/**'
+      - 'python/tts_server/**'
+      - 'scripts/**'
+      - 'src-tauri/src/env_manager/**'
+      - 'src-tauri/tests/runtime_install.rs'
+      - 'src-tauri/build.rs'
+      - '.github/workflows/runtime-install.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'python/pyproject.toml'
+      - 'python/uv.lock'
+      - 'python/.python-version'
+      - 'python/vendor/**'
+      - 'python/tts_server/**'
+      - 'scripts/**'
+      - 'src-tauri/src/env_manager/**'
+      - 'src-tauri/tests/runtime_install.rs'
+      - 'src-tauri/build.rs'
+      - '.github/workflows/runtime-install.yml'
+  schedule:
+    - cron: '23 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runtime-install-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  install:
+    name: Install (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            label: macOS arm64, mps
+            variant: mps
+          - os: windows-latest
+            label: Windows x64, cpu
+            variant: cpu
+          - os: ubuntu-latest
+            label: Linux x64, cpu
+            variant: cpu
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Tauri's Linux build needs webkit2gtk and its build-time deps.
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev librsvg2-dev patchelf build-essential \
+            curl wget file libssl-dev libgtk-3-dev \
+            libayatana-appindicator3-dev
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable (branch tip, 2026-11-15)
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+
+      # Windows uses the PowerShell staging script so that it is exercised too.
+      - name: Stage bundle resources (PowerShell)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/stage-resources.ps1
+
+      - name: Stage bundle resources
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash scripts/stage-resources.sh
+
+      - name: Install the runtime with the app's setup code
+        shell: bash
+        env:
+          PRIVATEVOICE_FORCE_TORCH_VARIANT: ${{ matrix.variant }}
+        run: >
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+          --test runtime_install -- --ignored --nocapture
+
+  locks:
+    name: Every GPU variant resolves
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Dry-run every variant for every target and check PyTorch wheels exist
+        run: bash scripts/check-runtime-locks.sh
+
+      - name: Vendored sox wheel is reproducible from the PyPI sdist
+        run: |
+          bash scripts/download-uv.sh x86_64-unknown-linux-gnu "$RUNNER_TEMP/uv"
+          UV="$RUNNER_TEMP/uv/uv" \
+          UV_CACHE_DIR="$RUNNER_TEMP/uv-cache" \
+          UV_PYTHON_INSTALL_DIR="$RUNNER_TEMP/python" \
+            bash scripts/build-vendored-sox.sh

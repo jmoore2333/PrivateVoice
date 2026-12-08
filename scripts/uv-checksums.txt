@@ -1,0 +1,9 @@
+# uv-version: 0.13.12
+# SHA-256 of the official astral-sh/uv release archives for every target
+# PrivateVoice ships. Values come from the release's published .sha256 files
+# and were cross-checked against a local download. scripts/download-uv.sh and
+# download-uv.ps1 refuse any archive that does not match. When bumping
+# scripts/uv-version.txt, replace every line and the header above.
+d905e1a64548255c3ed1235fc933e5f7d0d5b7351d2b458c715d47577fe1412c  uv-aarch64-apple-darwin.tar.gz
+12c4aa5774d2924cbc8b9b7a6b351951f9dfc5d7f11995742ed558434114bd1d  uv-x86_64-pc-windows-msvc.zip
+0bc2e0afabc7791518b20545e54bc5dec8c401b4063ce4b5060133a73210f8ee  uv-x86_64-unknown-linux-gnu.tar.gz

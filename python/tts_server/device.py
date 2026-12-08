@@ -121,12 +121,15 @@ def get_memory_info() -> dict:
     if torch.cuda.is_available():
         info["device"] = "cuda"
         try:
-            total = torch.cuda.get_device_properties(0).total_mem
-            free = total - torch.cuda.memory_allocated(0)
+            # The attribute is total_memory; the old `.total_mem` raised an
+            # AttributeError that was swallowed, so CUDA always showed 0 GB.
+            total = torch.cuda.get_device_properties(0).total_memory
+            # Device-wide free memory, including other processes' allocations.
+            free, _ = torch.cuda.mem_get_info(0)
             info["total_gb"] = round(total / (1024**3), 2)
             info["available_gb"] = round(free / (1024**3), 2)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Could not read CUDA memory info: %s", exc)
     elif torch.backends.mps.is_available():
         info["device"] = "mps"
         try:

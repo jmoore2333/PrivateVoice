@@ -60,11 +60,19 @@ class DownloadTracker:
             self._cumulative_total = 0
             self._cumulative_downloaded = 0
 
-    def start_session(self) -> None:
-        """Start a new download session (called before snapshot_download)."""
+    def start_session(self, file_name: str = "", total_bytes: int = 0) -> None:
+        """Start a new download session.
+
+        ``file_name`` labels the download (the model's display name) and
+        ``total_bytes`` is the full size of the pinned files when known.
+        """
         with self._progress_lock:
-            self._progress = DownloadProgress(status="downloading")
-            self._cumulative_total = 0
+            self._progress = DownloadProgress(
+                status="downloading",
+                file_name=file_name,
+                bytes_total=max(0, int(total_bytes or 0)),
+            )
+            self._cumulative_total = self._progress.bytes_total
             self._cumulative_downloaded = 0
             self._start_time = time.time()
             self._last_time = self._start_time
@@ -83,29 +91,42 @@ class DownloadTracker:
 
     def update_bytes(self, delta_bytes: int) -> None:
         """Update progress with bytes just downloaded (incremental)."""
-        current_time = time.time()
-
         with self._progress_lock:
             self._cumulative_downloaded += delta_bytes
-            self._progress.bytes_downloaded = self._cumulative_downloaded
+            self._recompute_rates_locked()
 
-            # Calculate speed (rolling average over last update interval)
-            time_delta = current_time - self._last_time
-            if time_delta > 0.1:  # Update speed every 100ms
-                bytes_delta = self._cumulative_downloaded - self._last_bytes
-                speed_bytes_per_sec = bytes_delta / time_delta
-                self._progress.speed_mbps = (speed_bytes_per_sec * 8) / (1024 * 1024)
+    def set_bytes(self, downloaded: int, total: int = 0) -> None:
+        """Set absolute progress (used by the model registry's cache poller)."""
+        with self._progress_lock:
+            if self._progress.status != "downloading":
+                return
+            if total and total > 0:
+                self._cumulative_total = int(total)
+                self._progress.bytes_total = int(total)
+            self._cumulative_downloaded = max(0, int(downloaded))
+            self._recompute_rates_locked()
 
-                self._last_time = current_time
-                self._last_bytes = self._cumulative_downloaded
+    def _recompute_rates_locked(self) -> None:
+        """Refresh bytes, speed and ETA. Caller holds ``_progress_lock``."""
+        current_time = time.time()
+        self._progress.bytes_downloaded = self._cumulative_downloaded
 
-            # Calculate ETA
-            if self._progress.speed_mbps > 0 and self._cumulative_total > 0:
-                remaining_bytes = self._cumulative_total - self._cumulative_downloaded
-                remaining_mbits = (remaining_bytes * 8) / (1024 * 1024)
-                self._progress.eta = remaining_mbits / self._progress.speed_mbps
-            else:
-                self._progress.eta = 0
+        # Speed: average over the interval since the last refresh (>= 100 ms)
+        time_delta = current_time - self._last_time
+        if time_delta > 0.1:
+            bytes_delta = self._cumulative_downloaded - self._last_bytes
+            speed_bytes_per_sec = max(0.0, bytes_delta / time_delta)
+            self._progress.speed_mbps = (speed_bytes_per_sec * 8) / (1024 * 1024)
+
+            self._last_time = current_time
+            self._last_bytes = self._cumulative_downloaded
+
+        if self._progress.speed_mbps > 0 and self._cumulative_total > 0:
+            remaining_bytes = max(0, self._cumulative_total - self._cumulative_downloaded)
+            remaining_mbits = (remaining_bytes * 8) / (1024 * 1024)
+            self._progress.eta = remaining_mbits / self._progress.speed_mbps
+        else:
+            self._progress.eta = 0
 
     def complete_download(self) -> None:
         """Called when all downloads complete successfully."""
@@ -158,6 +179,8 @@ def create_hf_tqdm_class():
         """tqdm-compatible progress bar that reports to DownloadTracker."""
 
         def __init__(self, *args, **kwargs):
+            # tqdm(iterable, ...) wraps an iterable; keep it so iteration works.
+            self.iterable = args[0] if args else kwargs.get("iterable")
             self.total = kwargs.get("total", 0) or 0
             self.desc = kwargs.get("desc", "") or ""
             self.n = 0
@@ -176,10 +199,14 @@ def create_hf_tqdm_class():
             pass
 
         def __iter__(self):
-            return iter([])
+            if self.iterable is None:
+                return iter([])
+            return iter(self.iterable)
 
         def __len__(self):
-            return 0
+            if self.iterable is not None and hasattr(self.iterable, "__len__"):
+                return len(self.iterable)
+            return int(self.total or 0)
 
         def __bool__(self):
             return True

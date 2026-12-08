@@ -13,6 +13,8 @@
     seed: number | null;
     referenceAudioUrl: string | null;
     referenceAudioBlob: Blob | null;
+    /** Low-quality (x-vector only) mode. The store owns it; this panel only shows and reports it. */
+    lowQualityMode?: boolean;
     isGenerating: boolean;
     /**
      * Batch mode reuses this panel for voice configuration only. The text to
@@ -32,6 +34,8 @@
     textTranslationError?: string | null;
     modelSupported?: boolean;
     modelLoading?: boolean;
+    /** Why the model cannot be switched now (batch or generation running), or null. */
+    modelLockedReason?: string | null;
     recommendedModelLabel?: string;
     recommendedModelHint?: string;
     onGenerate: () => void;
@@ -39,6 +43,7 @@
     onLanguageChange?: (lang: string) => void;
     onReferenceTextChange?: (text: string) => void;
     onReferenceAudioChange?: (blob: Blob, url: string) => void;
+    onReferenceAudioClear?: () => void;
     onAutoTranscribe?: () => void;
     onUseTranslation?: () => void;
     onTranslateText?: () => void;
@@ -54,6 +59,7 @@
     seed = $bindable(),
     referenceAudioUrl,
     referenceAudioBlob,
+    lowQualityMode = false,
     isGenerating,
     batchMode = false,
     elapsedTime = 0,
@@ -68,6 +74,7 @@
     textTranslationError = null,
     modelSupported = true,
     modelLoading = false,
+    modelLockedReason = null,
     recommendedModelLabel = "0.6B Base",
     recommendedModelHint = "",
     onGenerate,
@@ -75,6 +82,7 @@
     onLanguageChange,
     onReferenceTextChange,
     onReferenceAudioChange,
+    onReferenceAudioClear,
     onAutoTranscribe,
     onUseTranslation,
     onTranslateText,
@@ -83,7 +91,7 @@
     onLoadModel,
   }: Props = $props();
 
-  let lowQualityMode = $state(false);
+  let importError = $state<string | null>(null);
 
   const canGenerate = $derived(
     !!modelSupported &&
@@ -113,7 +121,8 @@
           {#if onLoadModel}
             <button
               class="mt-2 text-sm text-[var(--color-accent)] hover:underline disabled:opacity-50"
-              disabled={modelLoading}
+              disabled={modelLoading || Boolean(modelLockedReason)}
+              title={modelLockedReason ?? undefined}
               onclick={onLoadModel}
             >
               {modelLoading ? 'Loading model...' : `Load ${recommendedModelLabel}`}
@@ -133,14 +142,24 @@
     <AudioRecorder
       restoredAudioUrl={referenceAudioUrl}
       onRecordingComplete={(blob, url) => onReferenceAudioChange?.(blob, url)}
-      onImport={(file) => {
-        const url = URL.createObjectURL(file);
-        file.arrayBuffer().then(buffer => {
-          const blob = new Blob([buffer], { type: file.type });
-          onReferenceAudioChange?.(blob, url);
-        });
+      onClear={() => {
+        importError = null;
+        onReferenceAudioClear?.();
+      }}
+      onImport={(file, url) => {
+        importError = null;
+        file.arrayBuffer().then(
+          (buffer) => onReferenceAudioChange?.(new Blob([buffer], { type: file.type }), url),
+          (e) => {
+            URL.revokeObjectURL(url);
+            importError = `Could not read ${file.name}: ${e instanceof Error ? e.message : String(e)}`;
+          }
+        );
       }}
     />
+    {#if importError}
+      <p class="text-xs text-[var(--color-error)]" role="alert">{importError}</p>
+    {/if}
   </div>
 
   <!-- Step 2: Transcript -->
@@ -157,6 +176,7 @@
         <button
           class="w-4 h-4 rounded-full bg-[var(--color-bg-hover)] text-[var(--color-text-muted)] text-xs"
           title="Enter exactly what is said in the reference audio"
+          aria-label="Help: reference transcript"
           onclick={() => helpStore.open('voice-clone')}
         >
           ?
@@ -234,8 +254,8 @@
     <label class="flex items-start gap-2 text-sm text-[var(--color-text-muted)]">
       <input
         type="checkbox"
-        bind:checked={lowQualityMode}
-        onchange={() => onLowQualityModeChange?.(lowQualityMode)}
+        checked={lowQualityMode}
+        onchange={(e) => onLowQualityModeChange?.(e.currentTarget.checked)}
         class="rounded border-[var(--color-border-default)] mt-0.5"
       />
       <span>
@@ -294,7 +314,7 @@
   {#if !batchMode}
     <!-- Generate Button -->
     <button
-      class="w-full py-3 rounded-lg bg-[var(--color-accent)] text-white font-medium hover:bg-[var(--color-accent-hover)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+      class="w-full py-3 rounded-lg bg-[var(--color-accent)] text-[var(--color-on-accent)] font-medium hover:bg-[var(--color-accent-hover)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
       disabled={!canGenerate || isGenerating || modelLoading}
       onclick={onGenerate}
     >

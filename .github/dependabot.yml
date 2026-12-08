@@ -1,0 +1,118 @@
+# Dependabot: weekly update PRs and (independently of this file) security updates.
+#
+# Every ecosystem waits 7 days after a release before proposing it, which keeps a
+# freshly published (or freshly compromised) version out of the repo. Security
+# updates ignore the cooldown. Minor and patch updates are grouped so a week of
+# churn is one PR; major bumps stay separate so they get their own review.
+version: 2
+
+updates:
+  # Frontend (pnpm workspace at the repo root).
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "build(deps)"
+    groups:
+      npm-minor-patch:
+        update-types: [minor, patch]
+    ignore:
+      # The Tauri npm packages must stay on the same minor line as the Rust
+      # crates (the Tauri CLI refuses a mismatch). Bump them by hand together
+      # with src-tauri/Cargo.toml; patch updates still arrive here.
+      - dependency-name: "@tauri-apps/*"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+
+  # Rust shell.
+  - package-ecosystem: cargo
+    directory: /src-tauri
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "build(deps)"
+    groups:
+      cargo-minor-patch:
+        update-types: [minor, patch]
+    ignore:
+      # tauri 2.12+ pulls a different webview2-com and webkit2gtk major than the
+      # ones lib.rs links directly. Move the tauri crates, the plugins and the
+      # @tauri-apps npm packages together, by hand, as one change.
+      # Keep this list in step with the `~` pins in src-tauri/Cargo.toml: that
+      # includes tauri-runtime, tauri-runtime-wry and tauri-utils (listed only
+      # to hold tauri's runtime on the 2.11 line) and sysinfo (0.38+ moves off
+      # the windows 0.61 crate). Patch updates still arrive within each `~`.
+      - dependency-name: "tauri"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "tauri-build"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "tauri-plugin-*"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "tauri-runtime"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "tauri-runtime-wry"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "tauri-utils"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "sysinfo"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "webview2-com"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "webkit2gtk"
+        update-types: ["version-update:semver-major"]
+
+  # GitHub Actions. Actions are pinned to full commit SHAs with a version
+  # comment; Dependabot updates both.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci"
+    groups:
+      actions-minor-patch:
+        update-types: [minor, patch]
+
+  # Python sidecar. Needs python/pyproject.toml and python/uv.lock. Any change
+  # to the resolved dependencies also needs python/requirements.sha256 refreshed
+  # (see CLAUDE.md), which the release build enforces.
+  - package-ecosystem: uv
+    directory: /python
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "build(deps)"
+    groups:
+      python-minor-patch:
+        update-types: [minor, patch]
+    ignore:
+      # The PyTorch line is chosen per GPU channel by the installer, not here.
+      - dependency-name: "torch"
+      - dependency-name: "torchaudio"
+      - dependency-name: "torchvision"
+
+  # Dev-only MCP server in the testing plugin.
+  - package-ecosystem: uv
+    directory: /privatevoice-control/mcp-server
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "build(deps)"
+    groups:
+      mcp-server-minor-patch:
+        update-types: [minor, patch]

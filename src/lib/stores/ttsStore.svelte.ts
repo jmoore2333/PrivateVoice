@@ -5,11 +5,20 @@
 import {
   ttsClient,
   isCancellation,
+  downloadByteCounts,
   GenerationTimeoutError,
+  type DownloadProgress,
   type Speaker,
   PRESET_SPEAKERS,
 } from "$lib/api/ttsClient";
 import { settingsStore } from "./settingsStore.svelte";
+import {
+  saveBlobAs,
+  localTimestamp,
+  audioExtension,
+  audioFilter,
+  type ExportOutcome,
+} from "$lib/utils/exportFile";
 
 export type TTSMode = "custom-voice" | "voice-clone" | "voice-design";
 
@@ -57,6 +66,38 @@ function modelSupportsMode(modelId: string | null, mode: TTSMode): boolean {
   return capabilities?.includes(mode) ?? false;
 }
 
+/** Progress of the model download behind the current loadModel() call. */
+export interface ModelDownloadState {
+  status: DownloadProgress["status"];
+  fileName: string;
+  /** Progress counters: bytes when `exactBytes`, otherwise whatever units the
+   *  server's older fields used (they can be file counts), so only the ratio
+   *  is meaningful. */
+  done: number;
+  total: number;
+  /** The server reported real byte counts (total_bytes > 0). */
+  exactBytes: boolean;
+  /** Measured here from successive samples; 0 until known. */
+  bytesPerSecond: number;
+  /** Seconds left at the measured rate; 0 when unknown. */
+  etaSeconds: number;
+}
+
+/** How often /download-progress is polled while a model loads. */
+export const MODEL_DOWNLOAD_POLL_MS = 500;
+
+/**
+ * How long Cancel waits for the engine to confirm the stop before the UI stops
+ * waiting on its own. The engine answers a cancelled request with 499; if it
+ * cannot interrupt the current take, the request is abandoned after this.
+ */
+export const CANCEL_GRACE_MS = 10_000;
+
+function initialSpeaker(): Speaker {
+  const preferred = settingsStore.state.defaultSpeaker;
+  return PRESET_SPEAKERS.includes(preferred as Speaker) ? (preferred as Speaker) : "aiden";
+}
+
 export interface TTSState {
   // Server state
   serverConnected: boolean;
@@ -84,7 +125,13 @@ export interface TTSState {
 
   // Loading states
   isGenerating: boolean;
+  /** Cancel was pressed; waiting for the engine to stop. */
+  isCancelling: boolean;
   isLoadingModel: boolean;
+  /** Model being loaded by the in-flight loadModel() call. */
+  loadingModelId: string | null;
+  /** Download progress while a model loads; null when idle or unknown. */
+  modelDownload: ModelDownloadState | null;
   error: string | null;
 }
 
@@ -97,7 +144,7 @@ function createTTSStore() {
     mode: "custom-voice",
     text: "",
     language: "English",
-    speaker: "aiden",
+    speaker: initialSpeaker(),
     instruction: "",
     voiceDescription: "",
     seed: null,
@@ -107,19 +154,36 @@ function createTTSStore() {
     audioUrl: null,
     audioBlob: null,
     isGenerating: false,
+    isCancelling: false,
     isLoadingModel: false,
+    loadingModelId: null,
+    modelDownload: null,
     error: null,
   });
+
+  let loadInFlight: Promise<void> | null = null;
+  let cancelRequested = false;
+  let cancelGraceTimer: ReturnType<typeof setTimeout> | null = null;
 
   async function checkServerHealth() {
     try {
       await ttsClient.health();
-      state.serverConnected = true;
+      // Learn what is loaded BEFORE announcing the connection: auto-load keys
+      // on serverConnected, and must not see a stale "no model".
       await refreshModelStatus();
+      state.serverConnected = true;
     } catch {
       state.serverConnected = false;
       state.modelLoaded = false;
     }
+  }
+
+  /** The engine process went away; nothing is loaded any more. */
+  function markServerDisconnected() {
+    state.serverConnected = false;
+    state.modelLoaded = false;
+    state.modelId = null;
+    state.device = null;
   }
 
   async function refreshModelStatus() {
@@ -133,17 +197,82 @@ function createTTSStore() {
     }
   }
 
-  async function loadModel(modelId: string = "0.6b") {
+  /**
+   * Poll /download-progress while a model loads. The first poll waits one
+   * interval, so a model that is already cached never flashes a progress bar.
+   */
+  function startDownloadPolling(): () => void {
+    let stopped = false;
+    let pollInFlight = false;
+    // Rate is measured here from the byte counter rather than taken from the
+    // server's speed field, which was derived from a file-count bar.
+    let lastSample: { bytes: number; at: number } | null = null;
+    let rate = 0;
+    const timer = setInterval(async () => {
+      if (stopped || pollInFlight) return;
+      pollInFlight = true;
+      try {
+        const progress = await ttsClient.getDownloadProgress();
+        if (stopped) return;
+        const { done, total } = downloadByteCounts(progress);
+        const exactBytes = (progress.total_bytes ?? 0) > 0;
+        const now = Date.now();
+        if (exactBytes && lastSample && now > lastSample.at && done >= lastSample.bytes) {
+          const instant = ((done - lastSample.bytes) * 1000) / (now - lastSample.at);
+          rate = rate > 0 ? rate * 0.7 + instant * 0.3 : instant;
+        }
+        lastSample = exactBytes ? { bytes: done, at: now } : null;
+        state.modelDownload = {
+          status: progress.status,
+          fileName: progress.file_name ?? "",
+          done,
+          total,
+          exactBytes,
+          bytesPerSecond: exactBytes ? rate : 0,
+          etaSeconds: exactBytes && rate > 0 ? Math.max(0, (total - done) / rate) : 0,
+        };
+      } catch {
+        // Progress is informational; the load itself reports failures.
+      } finally {
+        pollInFlight = false;
+      }
+    }, MODEL_DOWNLOAD_POLL_MS);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }
+
+  /**
+   * Load a model. Only one load runs at a time: a call made while another is
+   * in flight joins it instead of starting a second download.
+   */
+  function loadModel(modelId: string = "0.6b"): Promise<void> {
+    if (loadInFlight) return loadInFlight;
+
     state.isLoadingModel = true;
+    state.loadingModelId = modelId;
+    state.modelDownload = null;
     state.error = null;
-    try {
-      await ttsClient.loadModel(modelId);
-      await refreshModelStatus();
-    } catch (e) {
-      state.error = e instanceof Error ? e.message : "Failed to load model";
-    } finally {
-      state.isLoadingModel = false;
-    }
+    const stopPolling = startDownloadPolling();
+
+    loadInFlight = (async () => {
+      try {
+        await ttsClient.loadModel(modelId);
+        await refreshModelStatus();
+      } catch (e) {
+        state.error = e instanceof Error ? e.message : "Failed to load model";
+        // A failed switch can leave the server with no model at all.
+        await refreshModelStatus();
+      } finally {
+        stopPolling();
+        state.modelDownload = null;
+        state.loadingModelId = null;
+        state.isLoadingModel = false;
+        loadInFlight = null;
+      }
+    })();
+    return loadInFlight;
   }
 
   async function generate() {
@@ -164,6 +293,8 @@ function createTTSStore() {
     }
 
     state.isGenerating = true;
+    state.isCancelling = false;
+    cancelRequested = false;
     state.error = null;
 
     // Clear previous audio
@@ -178,6 +309,7 @@ function createTTSStore() {
       const format = settingsStore.state.exportFormat || "wav";
       const sampleRate = format === "wav" ? settingsStore.state.wavSampleRate : null;
       const bitDepth = format === "wav" ? settingsStore.state.wavBitDepth : 16;
+      const mp3Bitrate = format === "mp3" ? settingsStore.state.mp3Bitrate ?? 192 : undefined;
 
       switch (state.mode) {
         case "custom-voice":
@@ -200,6 +332,7 @@ function createTTSStore() {
             seed: state.seed,
             sample_rate: sampleRate,
             bit_depth: bitDepth,
+            mp3_bitrate: mp3Bitrate,
           });
           break;
 
@@ -221,6 +354,7 @@ function createTTSStore() {
               seed: state.seed,
               sample_rate: sampleRate,
               bit_depth: bitDepth,
+              mp3_bitrate: mp3Bitrate,
             }
           );
           break;
@@ -238,14 +372,21 @@ function createTTSStore() {
             seed: state.seed,
             sample_rate: sampleRate,
             bit_depth: bitDepth,
+            mp3_bitrate: mp3Bitrate,
           });
           break;
       }
 
+      if (cancelRequested) {
+        // The engine finished before it saw the cancel. The user asked to stop,
+        // so do not present the take as if it had been wanted.
+        console.debug("[generate] result discarded after cancel");
+        return;
+      }
       state.audioBlob = blob;
       state.audioUrl = URL.createObjectURL(blob);
     } catch (e) {
-      if (isCancellation(e)) {
+      if (cancelRequested || isCancellation(e)) {
         // User-initiated stop. Issue #13: the old check only matched a
         // DOMException, but the client aborted with a string, so cancelling
         // raised a false "Generation failed" banner every time.
@@ -258,12 +399,35 @@ function createTTSStore() {
         state.error = msg;
       }
     } finally {
+      if (cancelGraceTimer) {
+        clearTimeout(cancelGraceTimer);
+        cancelGraceTimer = null;
+      }
+      cancelRequested = false;
+      state.isCancelling = false;
       state.isGenerating = false;
     }
   }
 
+  /**
+   * Stop the current generation.
+   *
+   * Aborting only the HTTP request left the engine computing the abandoned take
+   * while the UI looked idle, and the next request queued behind it. Ask the
+   * engine to stop and wait (showing "Stopping...") for it to answer the
+   * pending request; give up waiting after CANCEL_GRACE_MS.
+   */
   function abortGeneration() {
-    ttsClient.abortGeneration();
+    if (!state.isGenerating || cancelRequested) return;
+    cancelRequested = true;
+    state.isCancelling = true;
+    void ttsClient.cancelGeneration().catch((e) => {
+      console.debug("[generate] cancel request failed:", e);
+    });
+    cancelGraceTimer = setTimeout(() => {
+      cancelGraceTimer = null;
+      ttsClient.abortGeneration();
+    }, CANCEL_GRACE_MS);
   }
 
   function setMode(mode: TTSMode) {
@@ -318,55 +482,43 @@ function createTTSStore() {
     state.error = null;
   }
 
-  function generateFilename(): string {
+  function setError(message: string | null) {
+    state.error = message;
+  }
+
+  function generateFilename(ext: string, now: Date = new Date()): string {
     const modeNames: Record<TTSMode, string> = {
       "custom-voice": "CustomVoice",
       "voice-clone": "VoiceClone",
       "voice-design": "VoiceDesign",
     };
-    const modeName = modeNames[state.mode];
-    const now = new Date();
-    const datestamp = now.toISOString().slice(0, 10);
-    const timestamp = now.toTimeString().slice(0, 8).replace(/:/g, "");
-    const format = settingsStore.state.exportFormat || "wav";
-    return `PrivateVoice_${modeName}_${datestamp}_${timestamp}.${format}`;
+    return `PrivateVoice_${modeNames[state.mode]}_${localTimestamp(now)}.${ext}`;
   }
 
-  async function downloadAudio() {
-    if (!state.audioBlob) return;
+  /**
+   * Save the current output through the native save dialog. A failure is shown
+   * in the error banner; it never falls back to a browser download in the app.
+   */
+  async function downloadAudio(): Promise<ExportOutcome | "failed" | "nothing"> {
+    const blob = state.audioBlob;
+    if (!blob) return "nothing";
 
-    const filename = generateFilename();
-
-    // Try native save dialog (Tauri)
+    // The bytes are in the format they were generated in, which may differ
+    // from the current setting.
+    const ext = blob.type ? audioExtension(blob) : settingsStore.state.exportFormat || "wav";
     try {
-      const { save } = await import("@tauri-apps/plugin-dialog");
-      const { writeFile } = await import("@tauri-apps/plugin-fs");
-
-      const defaultPath = settingsStore.state.exportFolder
-        ? `${settingsStore.state.exportFolder}/${filename}`
-        : filename;
-
-      const format = settingsStore.state.exportFormat || "wav";
-      const filterName = format === "mp3" ? "MP3 Audio" : "WAV Audio";
-      const filePath = await save({
-        defaultPath,
-        filters: [{ name: filterName, extensions: [format] }],
-      });
-
-      if (filePath) {
-        const arrayBuffer = await state.audioBlob.arrayBuffer();
-        await writeFile(filePath, new Uint8Array(arrayBuffer));
-      }
-      return;
-    } catch {
-      // Not in Tauri or plugin unavailable — fall back to browser download
+      return await saveBlobAs(
+        blob,
+        generateFilename(ext),
+        audioFilter(ext),
+        settingsStore.state.exportFolder
+      );
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      console.error("[export] failed:", e);
+      state.error = `Export failed: ${msg}`;
+      return "failed";
     }
-
-    // Browser fallback
-    const a = document.createElement("a");
-    a.href = state.audioUrl!;
-    a.download = filename;
-    a.click();
   }
 
   return {
@@ -374,6 +526,7 @@ function createTTSStore() {
       return state;
     },
     checkServerHealth,
+    markServerDisconnected,
     refreshModelStatus,
     loadModel,
     generate,
@@ -389,6 +542,7 @@ function createTTSStore() {
     setReferenceText,
     setCloneLowQualityMode,
     clearError,
+    setError,
     downloadAudio,
   };
 }

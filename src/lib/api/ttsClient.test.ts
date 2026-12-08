@@ -40,10 +40,11 @@ beforeEach(() => {
 
 afterEach(() => {
   // Ensure no leftover abort controllers between tests
-  if (ttsClient.isGenerating) {
-    ttsClient.abortGeneration();
-  }
+  ttsClient.abortGeneration();
+  ttsClient.abortBatch();
   ttsClient.setAccessToken(null);
+  ttsClient.setServerVerified(true);
+  ttsClient.setPort(8765);
   vi.restoreAllMocks();
 });
 
@@ -57,6 +58,25 @@ describe('request authentication', () => {
     const options = fetchMock.mock.calls[0][1];
     expect(options?.headers).toBeInstanceOf(Headers);
     expect((options?.headers as Headers).get('X-API-Key')).toBe('token-123');
+  });
+
+  it('never sends X-API-Key before the sidecar is verified (KNOWN-READY)', async () => {
+    ttsClient.setAccessToken('token-123');
+    ttsClient.setServerVerified(false);
+    fetchMock.mockImplementation(async () => jsonResponse({ status: 'ok', version: '1.0.0' }));
+
+    await ttsClient.health();
+    await ttsClient.getModelStatus().catch(() => undefined);
+
+    for (const call of fetchMock.mock.calls) {
+      const headers = new Headers(call[1]?.headers);
+      expect(headers.get('X-API-Key')).toBeNull();
+    }
+
+    ttsClient.setServerVerified(true);
+    await ttsClient.health();
+    const last = fetchMock.mock.calls[fetchMock.mock.calls.length - 1];
+    expect(new Headers(last[1]?.headers).get('X-API-Key')).toBe('token-123');
   });
 });
 
@@ -459,9 +479,6 @@ describe('abortGeneration', () => {
 
     const promise = ttsClient.generateCustomVoice({ text: 'Hi', speaker: 'aiden' });
 
-    // The request is in flight
-    expect(ttsClient.isGenerating).toBe(true);
-
     ttsClient.abortGeneration();
 
     await expect(promise).rejects.toThrow();
@@ -485,7 +502,6 @@ describe('abortGeneration', () => {
     const fakeFile = new File(['data'], 'audio.wav', { type: 'audio/wav' });
     const promise = ttsClient.generateVoiceClone('Hi', 'Ref', fakeFile);
 
-    expect(ttsClient.isGenerating).toBe(true);
     ttsClient.abortGeneration();
 
     await expect(promise).rejects.toThrow();
@@ -511,7 +527,6 @@ describe('abortGeneration', () => {
       voice_description: 'deep male voice',
     });
 
-    expect(ttsClient.isGenerating).toBe(true);
     ttsClient.abortGeneration();
 
     await expect(promise).rejects.toThrow();
@@ -523,71 +538,201 @@ describe('abortGeneration', () => {
   });
 
   it('is a no-op when no generation is in progress', () => {
-    expect(ttsClient.isGenerating).toBe(false);
     // Should not throw
-    ttsClient.abortGeneration();
-    expect(ttsClient.isGenerating).toBe(false);
+    expect(() => ttsClient.abortGeneration()).not.toThrow();
+    expect(() => ttsClient.abortBatch()).not.toThrow();
   });
 });
 
 // ===========================================================================
-// isGenerating
+// Request controllers (single vs batch)
 // ===========================================================================
 
-describe('isGenerating', () => {
-  it('is false initially', () => {
-    expect(ttsClient.isGenerating).toBe(false);
-  });
+/** A fetch that stays pending until its signal aborts, then rejects with the reason. */
+function pendingUntilAborted(onAbort?: () => void) {
+  return (_url: unknown, init?: RequestInit) =>
+    new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal as AbortSignal | undefined;
+      signal?.addEventListener(
+        'abort',
+        () => {
+          onAbort?.();
+          reject(signal.reason);
+        },
+        { once: true },
+      );
+    });
+}
 
-  it('is true while generation is in progress', async () => {
-    let resolveFetch!: (value: Response) => void;
-    fetchMock.mockImplementationOnce(
-      () => new Promise<Response>((resolve) => { resolveFetch = resolve; }),
-    );
+describe('request controllers', () => {
+  it('cancelling a single generation leaves a running batch alone', async () => {
+    let batchAborted = false;
+    fetchMock.mockImplementationOnce(pendingUntilAborted(() => { batchAborted = true; }) as never);
+    const batch = ttsClient.generateBatch({
+      mode: 'custom-voice',
+      items: [{ text: 'a', output_filename: 'a.wav' }],
+    });
+    const batchGuard = batch.catch((e) => e);
 
-    const promise = ttsClient.generateCustomVoice({ text: 'Hi', speaker: 'aiden' });
-    expect(ttsClient.isGenerating).toBe(true);
-
-    resolveFetch(blobResponse());
-    await promise;
-
-    expect(ttsClient.isGenerating).toBe(false);
-  });
-
-  it('is false after generation completes successfully', async () => {
-    fetchMock.mockResolvedValueOnce(blobResponse());
-
-    await ttsClient.generateCustomVoice({ text: 'Hi', speaker: 'aiden' });
-    expect(ttsClient.isGenerating).toBe(false);
-  });
-
-  it('is false after generation fails', async () => {
-    fetchMock.mockResolvedValueOnce(jsonResponse({ detail: 'error' }, 500));
-
-    await expect(
-      ttsClient.generateCustomVoice({ text: 'Hi', speaker: 'aiden' }),
-    ).rejects.toThrow();
-
-    expect(ttsClient.isGenerating).toBe(false);
-  });
-
-  it('is false after generation is aborted', async () => {
-    fetchMock.mockImplementationOnce(
-      (_url, init) =>
-        new Promise((_resolve, reject) => {
-          init?.signal?.addEventListener('abort', () => {
-            reject(new DOMException('Aborted', 'AbortError'));
-          });
-        }),
-    );
-
-    const promise = ttsClient.generateCustomVoice({ text: 'Hi', speaker: 'aiden' });
-    expect(ttsClient.isGenerating).toBe(true);
+    // Cmd+Enter during a batch used to start a single request that replaced the
+    // batch's controller; Cancel then aborted the wrong request.
+    fetchMock.mockImplementationOnce(pendingUntilAborted() as never);
+    const single = ttsClient.generateCustomVoice({ text: 'Hi', speaker: 'aiden' });
+    const singleGuard = single.catch((e) => e);
 
     ttsClient.abortGeneration();
-    await expect(promise).rejects.toThrow();
+    expect((await singleGuard).name).toBe('GenerationCancelledError');
+    expect(batchAborted).toBe(false);
 
-    expect(ttsClient.isGenerating).toBe(false);
+    ttsClient.abortBatch();
+    expect((await batchGuard).name).toBe('GenerationCancelledError');
+    expect(batchAborted).toBe(true);
+  });
+
+  it('a request that finishes does not clear a newer request\'s controller', async () => {
+    let resolveFirst!: (value: Response) => void;
+    fetchMock.mockImplementationOnce(
+      () => new Promise<Response>((resolve) => { resolveFirst = resolve; }),
+    );
+    const first = ttsClient.generateCustomVoice({ text: 'first', speaker: 'aiden' });
+
+    let secondAborted = false;
+    fetchMock.mockImplementationOnce(pendingUntilAborted(() => { secondAborted = true; }) as never);
+    const second = ttsClient.generateCustomVoice({ text: 'second', speaker: 'aiden' });
+    const secondGuard = second.catch((e) => e);
+
+    resolveFirst(blobResponse());
+    await first;
+
+    // The old finally block nulled the shared field, so this abort did nothing.
+    ttsClient.abortGeneration();
+    await secondGuard;
+    expect(secondAborted).toBe(true);
+  });
+});
+
+// ===========================================================================
+// Port selection (contract C2)
+// ===========================================================================
+
+describe('port selection', () => {
+  it('defaults to 127.0.0.1:8765', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ status: 'ok', version: '1' }));
+    await ttsClient.health();
+    expect(fetchMock.mock.calls[0][0]).toBe('http://127.0.0.1:8765/health');
+  });
+
+  it('uses the port the shell reports', async () => {
+    const { resolveTtsPort } = await import('./ttsClient');
+    const invoke = vi.fn().mockResolvedValue(8767);
+
+    ttsClient.setPort(await resolveTtsPort(invoke));
+    fetchMock.mockResolvedValueOnce(jsonResponse({ status: 'ok', version: '1' }));
+    await ttsClient.health();
+
+    expect(invoke).toHaveBeenCalledWith('get_tts_port');
+    expect(fetchMock.mock.calls[0][0]).toBe('http://127.0.0.1:8767/health');
+  });
+
+  it('falls back to 8765 when the command fails or answers nonsense', async () => {
+    const { resolveTtsPort } = await import('./ttsClient');
+    expect(await resolveTtsPort(vi.fn().mockRejectedValue(new Error('not in Tauri')))).toBe(8765);
+    expect(await resolveTtsPort(vi.fn().mockResolvedValue(undefined))).toBe(8765);
+    expect(await resolveTtsPort(vi.fn().mockResolvedValue('8766'))).toBe(8765);
+    expect(await resolveTtsPort(vi.fn().mockResolvedValue(70000))).toBe(8765);
+    expect(ttsClient.setPort(0)).toBe(8765);
+  });
+});
+
+// ===========================================================================
+// Server-side cancellation and busy/limit responses (contract C4)
+// ===========================================================================
+
+describe('cancellation and limit responses', () => {
+  const request = { text: 'hello', speaker: 'aiden' };
+
+  it('treats HTTP 499 as a cancellation, not a failure', async () => {
+    const { isCancellation } = await import('./ttsClient');
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 499 }));
+
+    const e = await ttsClient.generateCustomVoice(request).catch((err) => err);
+    expect(isCancellation(e)).toBe(true);
+  });
+
+  it('treats 409 with detail "cancelled" as a cancellation', async () => {
+    const { isCancellation } = await import('./ttsClient');
+    fetchMock.mockResolvedValueOnce(jsonResponse({ detail: 'cancelled' }, 409));
+
+    const e = await ttsClient.generateBatch({
+      mode: 'custom-voice',
+      items: [{ text: 'a', output_filename: 'a.wav' }],
+    }).catch((err) => err);
+    expect(isCancellation(e)).toBe(true);
+  });
+
+  it.each([
+    [409, 'Another generation is running. Try again when it finishes.'],
+    [413, 'Reference audio exceeds 25 MB.'],
+    [422, 'Text exceeds 2000 characters.'],
+  ])('shows the server detail for HTTP %i', async (status, detail) => {
+    const { ApiError, isCancellation } = await import('./ttsClient');
+    fetchMock.mockResolvedValueOnce(jsonResponse({ detail }, status));
+
+    const e = await ttsClient.generateCustomVoice(request).catch((err) => err);
+    expect(e).toBeInstanceOf(ApiError);
+    expect(e.message).toBe(detail);
+    expect(e.status).toBe(status);
+    expect(isCancellation(e)).toBe(false);
+  });
+
+  it('gives a readable message for a 409 without a detail body', async () => {
+    fetchMock.mockResolvedValueOnce(textResponse('', 409));
+    await expect(ttsClient.loadModel('1.7b')).rejects.toThrow(/busy/i);
+  });
+
+  it('shows the 409 detail when a model switch is refused', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ detail: 'A batch is running.' }, 409));
+    await expect(ttsClient.loadModel('1.7b')).rejects.toThrow('A batch is running.');
+  });
+
+  it('posts /cancel-generation for cancelGeneration', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ status: 'cancelled' }));
+    await ttsClient.cancelGeneration();
+    expect(fetchMock).toHaveBeenCalledWith('http://127.0.0.1:8765/cancel-generation', {
+      method: 'POST',
+    });
+  });
+});
+
+// ===========================================================================
+// Download byte counts (contract C5)
+// ===========================================================================
+
+describe('downloadByteCounts', () => {
+  const base = {
+    status: 'downloading' as const,
+    file_name: 'model.safetensors',
+    bytes_downloaded: 2,
+    bytes_total: 3,
+    speed_mbps: 0,
+    eta: 0,
+  };
+
+  it('prefers total_bytes/downloaded_bytes when the total is known', async () => {
+    const { downloadByteCounts } = await import('./ttsClient');
+    expect(downloadByteCounts({ ...base, downloaded_bytes: 500, total_bytes: 1000 })).toEqual({
+      done: 500,
+      total: 1000,
+    });
+  });
+
+  it('falls back to the legacy fields when total_bytes is 0 or missing', async () => {
+    const { downloadByteCounts } = await import('./ttsClient');
+    expect(downloadByteCounts({ ...base, downloaded_bytes: 0, total_bytes: 0 })).toEqual({
+      done: 2,
+      total: 3,
+    });
+    expect(downloadByteCounts(base)).toEqual({ done: 2, total: 3 });
   });
 });
 
@@ -1132,7 +1277,7 @@ describe('abort reasons (issue #13)', () => {
     await vi.advanceTimersByTimeAsync(SINGLE_GENERATION_TIMEOUT_MS * 3);
     expect(aborted).toBe(false);
 
-    ttsClient.abortGeneration();
+    ttsClient.abortBatch();
     await guard;
   });
 

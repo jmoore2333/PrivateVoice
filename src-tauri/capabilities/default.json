@@ -1,31 +1,32 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capability for the main window",
+  "description": "Capability for the main window. Least privilege: the webview may only touch the voice library under $APPDATA/library (plus files the user picks in a save/open dialog, which tauri-plugin-dialog adds to the fs scope for the session) and may only open the project's own links. It has no access to $APPDATA/python_env, whose code the native side runs.",
   "windows": ["main"],
   "permissions": [
     "core:default",
-    "opener:default",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://github.com/jmoore2333/PrivateVoice" },
+        { "url": "https://github.com/jmoore2333/PrivateVoice/*" },
+        { "url": "https://www.buymeacoffee.com/jmoore2333" }
+      ]
+    },
     "dialog:default",
     "dialog:allow-save",
     "dialog:allow-open",
-    "fs:default",
-    "fs:allow-write",
     "fs:allow-exists",
     "fs:allow-mkdir",
+    "fs:allow-read-file",
+    "fs:allow-read-text-file",
+    "fs:allow-write-file",
+    "fs:allow-write-text-file",
     "fs:allow-remove",
     "fs:allow-rename",
-    "fs:allow-app-write",
-    "fs:allow-app-read",
-    "fs:allow-app-meta",
-    "fs:allow-appcache-write",
-    "fs:allow-appcache-read",
-    "fs:allow-appdata-write-recursive",
-    "fs:allow-appdata-read-recursive",
-    "fs:allow-appdata-meta-recursive",
-    "fs:allow-desktop-write",
-    "fs:allow-desktop-read",
-    "fs:allow-download-write",
-    "fs:allow-download-read"
+    {
+      "identifier": "fs:scope",
+      "allow": [{ "path": "$APPDATA/library" }, { "path": "$APPDATA/library/**" }]
+    }
   ]
 }

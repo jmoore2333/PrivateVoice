@@ -1,142 +1,39 @@
 import { test, expect, Page } from '@playwright/test';
+import {
+  setupMocks,
+  defaultMockState,
+  libraryFiles,
+  readMockFile,
+  mockFilePaths,
+  type MockOptions,
+} from './helpers';
 
 /**
  * E2E Tests for Voice Library Drawer
  *
  * Tests library UI: open/close drawer, tabs, search, empty states,
- * and item management. All tests mock the API (CI-compatible).
+ * and item management. All tests mock the API (CI-compatible). The library
+ * lives in the in-memory file system that helpers.ts gives the Tauri mock,
+ * the same way the app stores it on disk.
  */
 
 // =============================================================================
-// HELPERS (shared with example.spec.ts patterns)
+// HELPERS
 // =============================================================================
 
-async function setupTauriMocks(page: Page, { failFs = false }: { failFs?: boolean } = {}) {
-  await page.addInitScript((opts) => {
-    (window as any).__TAURI_INTERNALS__ = {
-      invoke: async (cmd: string, args?: any) => {
-        // If failFs is true, reject any FS plugin calls so the library store
-        // falls back to localStorage (where seeded test data lives).
-        if (opts.failFs && cmd.startsWith('plugin:fs|')) {
-          throw new Error('Mock: Tauri FS not available in test');
-        }
-        // Mock env_manager commands
-        if (cmd === 'get_environment_status') {
-          return {
-            setup_complete: true,
-            gpu_target: 'mps',
-            gpu_display: 'Apple Silicon (MPS)',
-            python_path: '/mock/venv/bin/python',
-            venv_path: '/mock/venv',
-            disk_usage_mb: 2500,
-            uv_version: '0.6.6',
-            uv_needs_update: false,
-            state: 'ready',
-            state_detail: null,
-          };
-        }
-        if (cmd === 'repair_environment') {
-          return 'Environment marked for repair. Restart the app to re-run setup.';
-        }
-        if (cmd === 'detect_gpu') {
-          return JSON.stringify({ target: 'mps', display: 'Apple Silicon (MPS)' });
-        }
-        return undefined;
-      },
-      transformCallback: () => 0,
-    };
-  }, { failFs });
-}
+type SeedItem = {
+  id: string;
+  type: 'audio' | 'clone' | 'design';
+  name: string;
+  createdAt: string;
+  comment?: string;
+  tags?: string[];
+  metadata?: Record<string, string | boolean | undefined>;
+};
 
-async function setupApiMocks(page: Page) {
-  await page.route('**/127.0.0.1:8765/**', async (route) => {
-    const url = route.request().url();
-    if (url.includes('/health')) {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ status: 'ok', version: '1.0.0' }),
-      });
-    } else if (url.includes('/startup-status')) {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ phase: 'ready', message: 'Ready', progress: 100 }),
-      });
-    } else if (url.includes('/model-status')) {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          loaded: true,
-          model_id: '0.6b',
-          device: 'mps',
-          memory: { device: 'mps', total_gb: 16, available_gb: 8 },
-        }),
-      });
-    } else if (url.includes('/system-info')) {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          python_version: '3.11.0',
-          torch_version: '2.0.0',
-          device: 'mps',
-          device_name: 'Apple Silicon (MPS)',
-          memory_total_gb: 16,
-          memory_available_gb: 8,
-          cache_dir: '~/.cache/huggingface',
-        }),
-      });
-    } else if (url.includes('/speakers-info')) {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify([
-          { name: 'aiden', description: 'Warm and friendly', native_language: 'English', personality: 'Conversational', gender: 'Male' },
-          { name: 'serena', description: 'Clear and professional', native_language: 'English', personality: 'Professional', gender: 'Female' },
-        ]),
-      });
-    } else if (url.includes('/speakers')) {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          speakers: ['aiden', 'dylan', 'eric', 'ono_anna', 'ryan', 'serena', 'sohee', 'uncle_fu', 'vivian'],
-        }),
-      });
-    } else if (url.includes('/languages')) {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ languages: ['english', 'chinese', 'japanese', 'korean'] }),
-      });
-    } else if (url.includes('/download-progress')) {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ status: 'idle', file_name: '', bytes_downloaded: 0, bytes_total: 0, speed_mbps: 0, eta: 0 }),
-      });
-    } else if (url.includes('/load-model')) {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ status: 'loaded', model_id: '0.6b' }),
-      });
-    } else if (url.includes('/logs')) {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify([]),
-      });
-    } else {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({}),
-      });
-    }
-  });
+async function setupLibraryMocks(page: Page, options: MockOptions = {}) {
+  // A copy: the shared default state is mutated by /load-model.
+  await setupMocks(page, { ...defaultMockState }, options);
 }
 
 async function setupBypassOnboarding(page: Page) {
@@ -157,27 +54,6 @@ async function setupBypassOnboarding(page: Page) {
     };
     localStorage.setItem('privatevoice-settings', JSON.stringify(settings));
   });
-}
-
-/**
- * Seed the library with test items via localStorage.
- * Since Tauri FS isn't available in E2E browser context,
- * the store falls back to localStorage.
- */
-async function seedLibrary(page: Page, items: Array<{
-  id: string;
-  type: 'audio' | 'clone' | 'design';
-  name: string;
-  createdAt: string;
-  comment?: string;
-  tags?: string[];
-  metadata?: Record<string, string | boolean | undefined>;
-}>) {
-  await page.addInitScript((serializedItems) => {
-    localStorage.setItem('privatevoice-library', JSON.stringify({
-      saved: serializedItems,
-    }));
-  }, items);
 }
 
 async function navigateAndWait(page: Page) {
@@ -204,8 +80,7 @@ async function openLibraryDrawer(page: Page) {
 
 test.describe('Voice Library Drawer', () => {
   test.beforeEach(async ({ page }) => {
-    await setupTauriMocks(page);
-    await setupApiMocks(page);
+    await setupLibraryMocks(page);
     await setupBypassOnboarding(page);
   });
 
@@ -231,9 +106,9 @@ test.describe('Voice Library Drawer', () => {
     await navigateAndWait(page);
     await openLibraryDrawer(page);
 
-    // Click the backdrop overlay
-    const backdrop = page.locator('[aria-label="Close drawer"]').first();
-    await backdrop.click({ force: true });
+    // Click the backdrop above the drawer (its centre is covered by the drawer)
+    const backdrop = page.locator('[aria-label="Close library"]');
+    await backdrop.click({ position: { x: 20, y: 20 } });
 
     await expect(page.getByRole('heading', { name: 'Voice Library' })).not.toBeVisible({ timeout: 5000 });
   });
@@ -327,12 +202,8 @@ test.describe('Voice Library with data', () => {
   ];
 
   test.beforeEach(async ({ page }) => {
-    // Use failFs: true so the library store falls back to localStorage,
-    // where seeded test data lives (Tauri FS mock would bypass localStorage).
-    await setupTauriMocks(page, { failFs: true });
-    await setupApiMocks(page);
+    await setupLibraryMocks(page, { files: libraryFiles(testItems) });
     await setupBypassOnboarding(page);
-    await seedLibrary(page, testItems);
   });
 
   test('shows saved audio items in Audio tab', async ({ page }) => {
@@ -419,35 +290,94 @@ test.describe('Voice Library with data', () => {
     await expect(page.getByText('Hello World Audio')).toBeVisible();
     await expect(page.getByText('Second Audio Clip')).toBeVisible();
   });
+
+  test('is a modal dialog that returns focus to the Library button', async ({ page }) => {
+    await navigateAndWait(page);
+    await openLibraryDrawer(page);
+    const dialog = page.getByRole('dialog', { name: 'Voice Library' });
+    await expect(dialog).toHaveAttribute('aria-modal', 'true');
+    // Focus moved into the dialog.
+    await expect.poll(() => dialog.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+
+    await page.keyboard.press('Escape');
+    await expect(dialog).not.toBeVisible();
+    await expect(page.locator('button[title="Voice Library"]')).toBeFocused();
+  });
+
+  test('Export writes the saved audio where the save dialog says', async ({ page }) => {
+    await navigateAndWait(page);
+    await openLibraryDrawer(page);
+    await page.getByRole('button', { name: /Audio \(/ }).click();
+
+    await page.getByRole('button', { name: 'More options for Hello World Audio' }).click();
+    await page.getByRole('button', { name: 'Export' }).click();
+
+    await expect(page.getByText('Exported “Hello World Audio”.')).toBeVisible();
+    expect(await readMockFile(page, '/mock/Exports/export.wav')).not.toBeNull();
+  });
+
+  test('Delete asks first; Keep keeps the item, Delete removes it and its files', async ({ page }) => {
+    await navigateAndWait(page);
+    await openLibraryDrawer(page);
+    await page.getByRole('button', { name: /Audio \(/ }).click();
+
+    await page.getByRole('button', { name: 'More options for Second Audio Clip' }).click();
+    await page.getByRole('button', { name: 'Delete' }).click();
+    const confirm = page.getByRole('group', { name: 'Confirm delete' });
+    await expect(confirm).toBeVisible();
+    await confirm.getByRole('button', { name: 'Keep' }).click();
+    await expect(page.getByText('Second Audio Clip')).toBeVisible();
+    expect(await mockFilePaths(page)).toContain('library/audio-2.wav');
+
+    await page.getByRole('button', { name: 'More options for Second Audio Clip' }).click();
+    await page.getByRole('button', { name: 'Delete' }).click();
+    await page.getByRole('group', { name: 'Confirm delete' }).getByRole('button', { name: 'Delete' }).click();
+    await expect(page.getByText('Second Audio Clip')).not.toBeVisible();
+    expect(await mockFilePaths(page)).not.toContain('library/audio-2.wav');
+    expect(await readMockFile(page, 'library/index.json')).not.toContain('audio-2');
+  });
+
+  test('Escape in the Rename box cancels the rename and leaves the Library open', async ({ page }) => {
+    await navigateAndWait(page);
+    await openLibraryDrawer(page);
+    await page.getByRole('button', { name: /Audio \(/ }).click();
+
+    await page.getByRole('button', { name: 'More options for Hello World Audio' }).click();
+    await page.getByRole('button', { name: 'Edit' }).click();
+    const rename = page.getByRole('dialog', { name: 'Rename' });
+    await expect(rename).toBeVisible();
+    await expect(rename.getByRole('textbox', { name: 'New name' })).toBeFocused();
+    await rename.getByRole('textbox', { name: 'New name' }).fill('Changed my mind');
+
+    await page.keyboard.press('Escape');
+    await expect(rename).not.toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Voice Library' })).toBeVisible();
+    await expect(page.getByText('Hello World Audio')).toBeVisible();
+    expect(await readMockFile(page, 'library/index.json')).not.toContain('Changed my mind');
+  });
 });
 
 // =============================================================================
 // ISSUE #11 REGRESSION — saved clones must never become Custom Voice speakers
 // =============================================================================
 //
-// Coverage note: seedLibrary writes localStorage, which requires
-// setupTauriMocks({ failFs: true }) — with failFs off the FS mock returns
-// undefined for every plugin:fs call and the store reads an empty index.
-// localStorage cannot hold a blob, so getReferenceBlob() returns null here and
-// the *successful* reuse path is not reachable in E2E. These tests therefore
-// pin the regression itself: picking a saved voice can never again produce
-// "Unknown speaker". The happy path is covered by libraryStore unit tests and
-// the manual checklist in docs/plans/issue-11-saved-voice-reuse.md.
+// The library is seeded into the mocked file system (index.json plus the WAV
+// files), so both the refusal paths and the successful reuse path run here.
 
 test.describe('Issue #11 — saved voice in Custom Voice', () => {
   test('a legacy clone without reference audio is not offered as a voice', async ({ page }) => {
-    await setupTauriMocks(page, { failFs: true });
-    await setupApiMocks(page);
-    await setupBypassOnboarding(page);
     // The exact item shape that produced "Unknown speaker: <uuid>": saved
     // before reference audio was persisted, so there is no voice to reuse.
-    await seedLibrary(page, [{
-      id: '8f20a31f-ed04-4b85-ac66-d8d5ff03f258',
-      type: 'clone' as const,
-      name: 'I remember there was like a ti...',
-      createdAt: '2026-08-15T00:00:00.000Z',
-      metadata: { referenceText: 'Testing, testing.' },
-    }]);
+    await setupLibraryMocks(page, {
+      files: libraryFiles([{
+        id: '8f20a31f-ed04-4b85-ac66-d8d5ff03f258',
+        type: 'clone' as const,
+        name: 'I remember there was like a ti...',
+        createdAt: '2026-08-15T00:00:00.000Z',
+        metadata: { referenceText: 'Testing, testing.' },
+      } as SeedItem]),
+    });
+    await setupBypassOnboarding(page);
     await navigateAndWait(page);
 
     await page.locator('nav').getByRole('button', { name: 'Custom Voice' }).click();
@@ -458,19 +388,22 @@ test.describe('Issue #11 — saved voice in Custom Voice', () => {
   });
 
   // An item must never advertise a voice it cannot deliver — that mismatch is
-  // the shape of the original bug. localStorage persists metadata but not blobs,
-  // so a stored hasReferenceAudio flag is cleared on load rather than trusted.
+  // the shape of the original bug. The flag lives in index.json but the bytes
+  // live on disk, so a hasReferenceAudio flag without its .ref.wav is cleared.
   test('a stored reference flag with no retrievable audio is not offered', async ({ page }) => {
-    await setupTauriMocks(page, { failFs: true });
-    await setupApiMocks(page);
+    await setupLibraryMocks(page, {
+      files: libraryFiles(
+        [{
+          id: 'voice-profile-1',
+          type: 'clone' as const,
+          name: 'Voice 1',
+          createdAt: '2026-08-15T00:00:00.000Z',
+          metadata: { referenceText: 'Testing, testing.', hasReferenceAudio: true },
+        } as SeedItem],
+        { withReferenceAudio: false }
+      ),
+    });
     await setupBypassOnboarding(page);
-    await seedLibrary(page, [{
-      id: 'voice-profile-1',
-      type: 'clone' as const,
-      name: 'Voice 1',
-      createdAt: '2026-08-15T00:00:00.000Z',
-      metadata: { referenceText: 'Testing, testing.', hasReferenceAudio: true },
-    }]);
     await navigateAndWait(page);
 
     await page.locator('nav').getByRole('button', { name: 'Custom Voice' }).click();
@@ -478,5 +411,55 @@ test.describe('Issue #11 — saved voice in Custom Voice', () => {
 
     await expect(page.getByText(/No reusable voices yet/)).toBeVisible({ timeout: 5000 });
     await expect(page.getByText(/Unknown speaker/)).toHaveCount(0);
+  });
+});
+
+// =============================================================================
+// READ-ONLY LIBRARY BANNER — Try again vs. Start a new index
+// =============================================================================
+
+test.describe('Library that could not be opened', () => {
+  test('a damaged index offers Try again and Start a new library index', async ({ page }) => {
+    await setupLibraryMocks(page, { files: { 'library/index.json': '{"truncated": ' } });
+    await setupBypassOnboarding(page);
+    await navigateAndWait(page);
+
+    await expect(page.getByText(/voice library index is damaged/)).toBeVisible();
+    await expect(page.getByTestId('library-retry')).toBeVisible();
+    await expect(page.getByTestId('library-reset-index')).toBeVisible();
+  });
+
+  test('a read failure offers only Try again, which reopens the library once it can be read', async ({ page }) => {
+    const items: SeedItem[] = [
+      { id: 'kept-1', type: 'audio', name: 'Kept Clip', createdAt: '2026-08-15T00:00:00.000Z' },
+    ];
+    await setupLibraryMocks(page, { files: libraryFiles(items) });
+    // Every exists() on the library folder fails until the test lifts it.
+    await page.addInitScript(() => {
+      (window as any).__failLibraryDir = true;
+      const internals = (window as any).__TAURI_INTERNALS__;
+      const original = internals.invoke;
+      internals.invoke = async (cmd: string, args?: any, options?: any) => {
+        if (cmd === 'plugin:fs|exists' && args?.path === 'library' && (window as any).__failLibraryDir) {
+          throw new Error('EIO: input/output error');
+        }
+        return original(cmd, args, options);
+      };
+    });
+    await setupBypassOnboarding(page);
+    await navigateAndWait(page);
+
+    await expect(page.getByText(/voice library could not be read just now/)).toBeVisible();
+    await expect(page.getByTestId('library-reset-index')).toHaveCount(0);
+
+    await page.evaluate(() => ((window as any).__failLibraryDir = false));
+    await page.getByTestId('library-retry').click();
+
+    await expect(page.getByTestId('library-retry')).toHaveCount(0);
+    await openLibraryDrawer(page);
+    await page.getByRole('button', { name: /Audio \(/ }).click();
+    await expect(page.getByText('Kept Clip')).toBeVisible();
+    // Nothing was set aside or rewritten.
+    expect((await mockFilePaths(page)).filter((p) => p.includes('damaged'))).toEqual([]);
   });
 });

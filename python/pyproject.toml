@@ -1,0 +1,148 @@
+# PrivateVoice Python runtime: the single source of truth for the sidecar's
+# third-party dependencies.
+#
+# The release app does not resolve anything on the user's machine. At build
+# time scripts/stage-resources.sh exports one hash-locked pylock.toml per torch
+# variant from uv.lock, and first-run setup installs exactly that file with
+# `uv pip sync --require-hashes --no-build`. Development uses the same lock:
+#
+#     cd python && uv sync                 # macOS (MPS), or Linux/Windows default torch
+#     cd python && uv sync --extra cpu     # Linux/Windows CPU-only torch
+#
+# After editing this file run `uv lock` (with the uv version in
+# scripts/uv-version.txt) and commit uv.lock. CI and the staging script run
+# `uv lock --check` and refuse a stale lock.
+
+[project]
+name = "privatevoice-runtime"
+version = "0"
+description = "Dependency set of the PrivateVoice TTS sidecar (not a published package)"
+requires-python = "==3.11.*"
+dependencies = [
+    # Exact versions are pinned below in [tool.uv] constraint-dependencies so
+    # every variant installs the same torch; the floors keep a stale index from
+    # silently resolving an old torch (CVE-2026-24747 is fixed in 2.10).
+    "torch>=2.10",
+    "torchaudio>=2.10",
+    # qwen-tts 0.1.1 hard-pins transformers 4.57.3 and imports its internals,
+    # so transformers cannot move until qwen-tts does.
+    "qwen-tts==0.1.1",
+    "transformers==4.57.3",
+    "accelerate>=1.15.0",
+    "safetensors>=0.4.0",
+    "sentencepiece>=0.2.0",
+    "soundfile>=0.12.0",
+    "librosa>=0.10.0",
+    "numpy>=1.24.0",
+    "lameenc>=1.7.0",
+    "fastapi>=0.109.0",
+    "uvicorn[standard]>=0.27.0",
+    "python-multipart>=0.0.6",
+    "faster-whisper>=1.0.0",
+    "huggingface-hub>=0.20.0",
+    "pydantic>=2.0.0",
+    # Newer onnxruntime releases (checked: 1.32.0) ship the 1DS telemetry
+    # collector; 1.28.0 does not. Keep this pin until that is re-checked.
+    "onnxruntime==1.28.0",
+    # sox is published on PyPI only as an sdist. The lock points at a
+    # reproducibly built pure-Python wheel in vendor/ (see
+    # scripts/build-vendored-sox.sh) so installs never build from source.
+    "sox==1.5.0",
+    # PyPI CA bundle with the distrusted e-Tugra/GLOBALTRUST/emSign roots removed.
+    "certifi>=2026.10.19",
+]
+
+# One extra per non-default torch build. macOS uses the default PyPI torch
+# (MPS) and installs no extra. Each extra must be installed on its own; uv
+# enforces that through `conflicts` below.
+[project.optional-dependencies]
+cpu = ["torch; sys_platform != 'darwin'", "torchaudio; sys_platform != 'darwin'"]
+# NVIDIA Turing (sm_75) through Blackwell, driver R580 or newer.
+cu132 = ["torch; sys_platform != 'darwin'", "torchaudio; sys_platform != 'darwin'"]
+# NVIDIA Maxwell through Hopper on drivers older than R580 (CUDA 12.6 line).
+cu126 = ["torch; sys_platform != 'darwin'", "torchaudio; sys_platform != 'darwin'"]
+# AMD ROCm, Linux only.
+rocm = [
+    "torch; sys_platform == 'linux'",
+    "torchaudio; sys_platform == 'linux'",
+    "triton-rocm; sys_platform == 'linux'",
+]
+
+[dependency-groups]
+dev = ["pytest>=8", "httpx>=0.27"]
+
+[tool.uv]
+package = false
+# The only platforms PrivateVoice ships for. Intel Macs are not supported:
+# PyTorch stopped publishing macOS x86_64 wheels after 2.2.
+environments = [
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "sys_platform == 'win32' and platform_machine == 'AMD64'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+conflicts = [
+    [
+        { extra = "cpu" },
+        { extra = "cu132" },
+        { extra = "cu126" },
+        { extra = "rocm" },
+    ],
+]
+# 2.14.1 is the newest torch published on every channel we use (PyPI, cpu,
+# cu132, cu126 and rocm7.2); cu126 ends at 2.14.1. torchaudio 2.11.0 is the
+# newest torchaudio; the GPU channels publish none, so every non-macOS variant
+# takes the +cpu build, which links only against libtorch's stable ABI and is
+# used solely for torchaudio.compliance.kaldi feature extraction.
+constraint-dependencies = [
+    "torch==2.14.1",
+    "torchaudio==2.11.0",
+]
+override-dependencies = [
+    # qwen-tts declares gradio for its optional web demo (qwen_tts/cli/demo.py);
+    # the server never imports it. Dropping it also drops pillow and pandas.
+    "gradio; sys_platform == 'never'",
+    # qwen-tts pins accelerate==1.12.0; 1.16.0 has no known advisories and
+    # passes the model-load and generation smoke test.
+    "accelerate==1.16.0",
+]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", extra = "cpu", marker = "sys_platform != 'darwin'" },
+    { index = "pytorch-cu132", extra = "cu132", marker = "sys_platform != 'darwin'" },
+    { index = "pytorch-cu126", extra = "cu126", marker = "sys_platform != 'darwin'" },
+    { index = "pytorch-rocm", extra = "rocm", marker = "sys_platform == 'linux'" },
+]
+torchaudio = [
+    { index = "pytorch-cpu", extra = "cpu", marker = "sys_platform != 'darwin'" },
+    { index = "pytorch-cpu", extra = "cu132", marker = "sys_platform != 'darwin'" },
+    { index = "pytorch-cpu", extra = "cu126", marker = "sys_platform != 'darwin'" },
+    { index = "pytorch-cpu", extra = "rocm", marker = "sys_platform == 'linux'" },
+]
+triton-rocm = [
+    { index = "pytorch-rocm", extra = "rocm", marker = "sys_platform == 'linux'" },
+]
+sox = { path = "vendor/sox-1.5.0-py3-none-any.whl" }
+
+# The PyTorch indexes are explicit: only the packages routed to them above may
+# come from them. Everything else (requests, urllib3, certifi, ...) comes from
+# PyPI, so the PyTorch index can never shadow PyPI.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-rocm"
+url = "https://download.pytorch.org/whl/rocm7.2"
+explicit = true

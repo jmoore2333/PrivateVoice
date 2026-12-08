@@ -1,53 +1,36 @@
 <script lang="ts">
   import WaveformPlayer from '$lib/components/audio/WaveformPlayer.svelte';
 
-  interface Suggestion {
-    message: string;
-    action: () => void;
-    actionLabel: string;
-  }
-
   interface Props {
     audioUrl?: string;
     isGenerating?: boolean;
+    /** Cancel was pressed and the engine has not stopped yet. */
+    isCancelling?: boolean;
     elapsedTime?: number;
     generatingText?: string;
     onRegenerate?: () => void;
     onSave?: () => void;
     onExport?: () => void;
     onCancel?: () => void;
-    suggestion?: Suggestion | null;
   }
 
   let {
     audioUrl,
     isGenerating = false,
+    isCancelling = false,
     elapsedTime = 0,
     generatingText,
     onRegenerate,
     onSave,
     onExport,
     onCancel,
-    suggestion,
   }: Props = $props();
 
   let waveformPlayer = $state<ReturnType<typeof WaveformPlayer>>();
-  let showSuggestion = $state(true);
 
   export function togglePlay() {
     waveformPlayer?.playPause();
   }
-
-  function dismissSuggestion() {
-    showSuggestion = false;
-  }
-
-  // Reset suggestion visibility when suggestion changes
-  $effect(() => {
-    if (suggestion) {
-      showSuggestion = true;
-    }
-  });
 </script>
 
 <div class="h-full flex flex-col">
@@ -55,7 +38,9 @@
     <!-- Generating State -->
     <div class="flex-1 flex flex-col items-center justify-center text-center">
       <div class="w-12 h-12 border-4 border-[var(--color-accent)] border-t-transparent rounded-full animate-spin mb-4"></div>
-      <p class="text-lg text-[var(--color-text-primary)] mb-2">Generating...</p>
+      <p class="text-lg text-[var(--color-text-primary)] mb-2" aria-live="polite">
+        {isCancelling ? 'Stopping...' : 'Generating...'}
+      </p>
       <p class="text-2xl font-mono text-[var(--color-accent)]">{elapsedTime.toFixed(1)}s</p>
       {#if generatingText}
         <p class="mt-4 text-sm text-[var(--color-text-muted)] max-w-md truncate px-4">
@@ -64,11 +49,17 @@
       {/if}
       {#if onCancel}
         <button
-          class="mt-4 px-4 py-2 rounded-lg border border-[var(--color-border-default)] text-sm text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] hover:border-[var(--color-border-strong)] transition-colors"
+          class="mt-4 px-4 py-2 rounded-lg border border-[var(--color-border-default)] text-sm text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] hover:border-[var(--color-border-strong)] transition-colors disabled:opacity-60 disabled:cursor-wait"
           onclick={onCancel}
+          disabled={isCancelling}
         >
-          Cancel
+          {isCancelling ? 'Stopping...' : 'Cancel'}
         </button>
+        {#if isCancelling}
+          <p class="mt-2 text-xs text-[var(--color-text-muted)] max-w-sm px-4">
+            Waiting for the engine to stop. A take that is almost done may finish first; it is discarded.
+          </p>
+        {/if}
       {/if}
     </div>
 
@@ -104,7 +95,7 @@
         </button>
 
         <button
-          class="flex items-center gap-2 px-4 py-2 rounded-lg bg-[var(--color-accent)] text-white hover:bg-[var(--color-accent-hover)] transition-colors"
+          class="flex items-center gap-2 px-4 py-2 rounded-lg bg-[var(--color-accent)] text-[var(--color-on-accent)] hover:bg-[var(--color-accent-hover)] transition-colors"
           onclick={onExport}
         >
           <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -114,28 +105,6 @@
         </button>
       </div>
 
-      <!-- Contextual Suggestion -->
-      {#if suggestion && showSuggestion}
-        <div class="mt-4 p-3 rounded-lg bg-[var(--color-accent-muted)] border border-[var(--color-accent)]/30 flex items-center justify-between">
-          <span class="text-sm text-[var(--color-text-primary)]">
-            {suggestion.message}
-          </span>
-          <div class="flex gap-2">
-            <button
-              class="text-sm text-[var(--color-accent)] hover:underline"
-              onclick={suggestion.action}
-            >
-              {suggestion.actionLabel}
-            </button>
-            <button
-              class="text-sm text-[var(--color-text-muted)] hover:text-[var(--color-text-secondary)]"
-              onclick={dismissSuggestion}
-            >
-              Dismiss
-            </button>
-          </div>
-        </div>
-      {/if}
     </div>
 
   {:else}
