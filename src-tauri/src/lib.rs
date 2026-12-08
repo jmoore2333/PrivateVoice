@@ -1,16 +1,31 @@
 mod env_manager;
+mod sidecar_proc;
+
+// The MCP bridge runs arbitrary JavaScript in the main webview for anyone who
+// can reach its WebSocket, with no authentication. It is a developer test
+// hook and must never be compiled into a build that could be shipped.
+#[cfg(all(feature = "mcp-bridge", not(debug_assertions)))]
+compile_error!(
+    "the mcp-bridge feature is debug-only: build it with `pnpm tauri build --debug --features mcp-bridge` or `pnpm tauri dev --features mcp-bridge`"
+);
 
 use rand::{distributions::Alphanumeric, Rng};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
-use std::net::TcpListener;
-use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
+use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 
 const MAX_LOG_ENTRIES: usize = 500;
-const TTS_SERVER_PORT: u16 = 8765;
+/// Longest sidecar log line kept; the rest of an over-long line is read as
+/// the next line, so a runaway print cannot grow memory without bound.
+const MAX_LOG_LINE_BYTES: usize = 8 * 1024;
+/// How often the monitor checks whether the sidecar is still running.
+const MONITOR_INTERVAL: Duration = Duration::from_millis(300);
 
 #[derive(Clone, serde::Serialize)]
 struct LogEntry {
@@ -26,8 +41,48 @@ struct StartupEvent {
     progress: u8,
 }
 
+/// Payload of the `sidecar-exited` event (contract C3).
+#[derive(Clone, serde::Serialize)]
+struct SidecarExitedEvent {
+    /// Process exit code; `null` when it was killed by a signal.
+    code: Option<i32>,
+    /// True when it exited before its listener was verified (i.e. before the
+    /// server ever became reachable).
+    during_startup: bool,
+}
+
+/// Payload of the `sidecar-ready` event: the sidecar's listener is verified to
+/// be our own child process on this port.
+#[derive(Clone, serde::Serialize)]
+struct SidecarReadyEvent {
+    port: u16,
+}
+
+/// The running sidecar. The mutex around this is only ever held for short,
+/// non-blocking sections (never across setup, port reclaim, kill/wait or
+/// sleeps), so the window-close and app-exit handlers on the main thread can
+/// always take it promptly.
 struct SidecarState {
-    child: Option<std::process::Child>,
+    child: Option<Child>,
+    /// Held for the child's lifetime. Closing it (on stop, or when this
+    /// process dies for any reason) gives the sidecar EOF on stdin, which it
+    /// can use as a parent-death signal (TTS_PARENT_LIFELINE=1).
+    stdin: Option<ChildStdin>,
+    /// Bumped whenever a child is stored or taken, so monitor and reader
+    /// threads belonging to an older child stand down.
+    generation: u64,
+    /// The listener was verified to be this child.
+    ready: bool,
+}
+
+/// Lock-free flags shared by commands and lifecycle handlers.
+struct SidecarControl {
+    /// A start_tts_server call is in progress (setup can take many minutes).
+    starting: AtomicBool,
+    /// The app is closing: do not spawn anything new.
+    shutting_down: AtomicBool,
+    /// The port the sidecar was started on (contract C2).
+    port: AtomicU16,
 }
 
 struct TtsServerAuthState {
@@ -65,8 +120,10 @@ impl LogBuffer {
 
 impl Drop for SidecarState {
     fn drop(&mut self) {
+        self.stdin = None;
         if let Some(ref mut child) = self.child {
             let _ = child.kill();
+            let _ = child.try_wait();
         }
     }
 }
@@ -163,195 +220,439 @@ fn generate_access_token() -> String {
         .collect()
 }
 
-/// Ensure the TTS server port is available, reclaiming it from an orphaned
-/// sidecar if necessary.
-///
-/// 1. Try to bind the port — if it succeeds the port is free.
-/// 2. If occupied, identify the process via platform tools.
-/// 3. If the process is an orphaned `tts_server.main` under our app data
-///    directory, kill it (SIGTERM → wait → SIGKILL fallback).
-/// 4. If it belongs to something else, return an error.
-fn ensure_port_available(port: u16, app: &tauri::AppHandle) -> Result<(), String> {
-    if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-        return Ok(());
-    }
 
-    println!(
-        "[sidecar] Port {} in use — checking for orphaned sidecar...",
-        port
+fn log_line(app: &tauri::AppHandle, level: &str, message: String) {
+    println!("[sidecar] {}", message);
+    let entry = LogEntry {
+        level: level.to_string(),
+        message,
+        timestamp: get_timestamp(),
+    };
+    let _ = app.emit("sidecar-log", entry.clone());
+    if let Some(buffer) = app.try_state::<Mutex<LogBuffer>>() {
+        if let Ok(mut buf) = buffer.lock() {
+            buf.add(entry);
+        }
+    }
+}
+
+fn emit_startup(app: &tauri::AppHandle, phase: &str, message: impl Into<String>, progress: u8) {
+    let _ = app.emit(
+        "sidecar-startup",
+        StartupEvent {
+            phase: phase.to_string(),
+            message: message.into(),
+            progress,
+        },
     );
+}
 
-    let pids = get_pids_on_port(port);
-    if pids.is_empty() {
-        return Err(format!(
-            "Port {} is already in use but the owning process could not be identified. \
-             Close it manually and retry.",
-            port
-        ));
+/// Environment variables removed from both sidecar spawns (contract C1).
+///
+/// HF_TOKEN & co. would otherwise authenticate every Hub request with the
+/// user's personal token, tying their PrivateVoice use to their account.
+/// HF_ENDPOINT could redirect model downloads; PYTHONHOME breaks the managed
+/// interpreter.
+const SIDECAR_ENV_REMOVE: &[&str] = &[
+    "HF_TOKEN",
+    "HUGGING_FACE_HUB_TOKEN",
+    "HF_TOKEN_PATH",
+    "HF_ENDPOINT",
+    "PYTHONHOME",
+];
+
+/// Environment set on both sidecar spawns (contract C1). The Python side sets
+/// the telemetry opt-outs itself as well; this is defence in depth and covers
+/// libraries that read them before tts_server's own code runs.
+fn sidecar_env(
+    port: u16,
+    access_token: &str,
+    hf_home: &Path,
+    hf_hub_cache: &Path,
+) -> Vec<(&'static str, String)> {
+    vec![
+        ("PYTHONUNBUFFERED", "1".into()),
+        // Pipe-backed stdio otherwise uses the ANSI code page on Windows, and
+        // the first non-cp1252 character in a log line raises inside logging.
+        ("PYTHONIOENCODING", "utf-8".into()),
+        ("TTS_SERVER_PORT", port.to_string()),
+        ("TTS_HOST", "127.0.0.1".into()),
+        ("TTS_SERVER_HOST", "127.0.0.1".into()),
+        ("TTS_ACCESS_TOKEN", access_token.into()),
+        // Keep all Hugging Face artifacts inside app-managed storage.
+        ("HF_HOME", hf_home.to_string_lossy().into_owned()),
+        ("HF_HUB_CACHE", hf_hub_cache.to_string_lossy().into_owned()),
+        ("TRANSFORMERS_CACHE", hf_hub_cache.to_string_lossy().into_owned()),
+        // No telemetry, no implicit credentials.
+        ("ORT_DISABLE_TELEMETRY", "1".into()),
+        ("HF_HUB_DISABLE_TELEMETRY", "1".into()),
+        ("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1".into()),
+        ("DO_NOT_TRACK", "1".into()),
+        ("DISABLE_SAFETENSORS_CONVERSION", "true".into()),
+        ("GRADIO_ANALYTICS_ENABLED", "False".into()),
+        // stdin is a pipe this process keeps open for the child's lifetime.
+        // EOF on it means PrivateVoice is gone (crash, force quit).
+        ("TTS_PARENT_LIFELINE", "1".into()),
+    ]
+}
+
+fn apply_sidecar_env(
+    cmd: &mut Command,
+    port: u16,
+    access_token: &str,
+    hf_home: &Path,
+    hf_hub_cache: &Path,
+) {
+    for key in SIDECAR_ENV_REMOVE {
+        cmd.env_remove(key);
     }
+    for (key, value) in sidecar_env(port, access_token, hf_home, hf_hub_cache) {
+        cmd.env(key, value);
+    }
+}
 
-    // Resolve our app-data directory to match against the process command.
-    let app_data_prefix = app
+fn lock_state(state: &Mutex<SidecarState>) -> MutexGuard<'_, SidecarState> {
+    // A panic elsewhere must not leave the sidecar unkillable.
+    state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Detach the current child (if any) from state. Its monitor and readers see
+/// the generation change and stop treating it as live, so a deliberate stop is
+/// never reported as a crash.
+fn take_child(app: &tauri::AppHandle) -> Option<(Child, Option<ChildStdin>)> {
+    let state = app.state::<Mutex<SidecarState>>();
+    let mut guard = lock_state(&state);
+    guard.generation += 1;
+    guard.ready = false;
+    let stdin = guard.stdin.take();
+    guard.child.take().map(|c| (c, stdin))
+}
+
+/// Directories whose programs belong to us: the app data dir (managed Python,
+/// venv, sidecar) and the bundled resources (uv).
+fn owned_program_dirs(app: &tauri::AppHandle) -> Vec<String> {
+    let mut dirs = Vec::new();
+    if let Ok(d) = app.path().app_data_dir() {
+        dirs.extend(sidecar_proc::dir_variants(&d));
+    }
+    if let Ok(d) = app.path().resource_dir() {
+        dirs.extend(sidecar_proc::dir_variants(&d));
+    }
+    dirs
+}
+
+/// Kill a detached child and reap it, waiting at most ~2 s.
+fn stop_child(app: &tauri::AppHandle, mut child: Child, stdin: Option<ChildStdin>) {
+    let pid = child.id();
+    drop(stdin);
+    // On Windows the venv's python.exe is a launcher whose child is the real
+    // interpreter; take down anything of ours underneath it first.
+    sidecar_proc::kill_descendants_of(pid, &owned_program_dirs(app));
+    let _ = child.kill();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) if Instant::now() >= deadline => {
+                println!("[sidecar] PID {} did not exit within 2 s of kill", pid);
+                break;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+/// Stop everything we started, without blocking on anything that can be held
+/// for long. Safe to call more than once and from the main thread.
+fn shutdown_sidecar(app: &tauri::AppHandle) {
+    if let Some(control) = app.try_state::<SidecarControl>() {
+        control.shutting_down.store(true, Ordering::SeqCst);
+    }
+    if app.try_state::<Mutex<SidecarState>>().is_some() {
+        if let Some((child, stdin)) = take_child(app) {
+            stop_child(app, child, stdin);
+        }
+    }
+    // First-run setup runs uv and the managed Python as child processes of
+    // this app; they are not tracked in SidecarState. Kill whatever of ours is
+    // still running so a quit during setup leaves nothing behind.
+    let killed = sidecar_proc::kill_own_descendants_under(&owned_program_dirs(app));
+    if killed > 0 {
+        println!("[sidecar] Stopped {} setup/engine process(es) on exit", killed);
+    }
+}
+
+/// Pick the port for a new sidecar (contract C2).
+///
+/// 8765 first. A port held by our own orphaned sidecar (a previous run that
+/// crashed or was force-quit) is reclaimed. A port held by anything else,
+/// including another running PrivateVoice, is skipped for the next one in
+/// 8766..=8770.
+fn select_port(app: &tauri::AppHandle) -> Result<u16, String> {
+    let app_data_dirs = app
         .path()
         .app_data_dir()
-        .map(|p| p.to_string_lossy().to_string())
+        .map(|d| sidecar_proc::dir_variants(&d))
         .unwrap_or_default();
+    let exe_stem = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "privatevoice".to_string());
 
-    for pid in &pids {
-        let cmd_line = get_process_command(*pid);
-        let is_our_sidecar = cmd_line.contains("tts_server")
-            && (!app_data_prefix.is_empty() && cmd_line.contains(&app_data_prefix));
+    let mut procs = None;
+    let mut busy = Vec::new();
+    for port in sidecar_proc::candidate_ports() {
+        if sidecar_proc::port_is_free(port) {
+            return Ok(port);
+        }
+        let Some(pids) = sidecar_proc::listener_pids(port) else {
+            busy.push(format!("{} (owner unknown)", port));
+            continue;
+        };
+        if pids.is_empty() {
+            // Not listening but not bindable either (e.g. just released).
+            thread::sleep(Duration::from_millis(200));
+            if sidecar_proc::port_is_free(port) {
+                return Ok(port);
+            }
+            busy.push(format!("{} (unavailable)", port));
+            continue;
+        }
+        let procs = procs.get_or_insert_with(sidecar_proc::snapshot_processes);
+        let holders: Vec<(u32, sidecar_proc::PortHolder)> = pids
+            .iter()
+            .map(|pid| {
+                (
+                    *pid,
+                    sidecar_proc::classify_port_holder(*pid, procs, &app_data_dirs, &exe_stem),
+                )
+            })
+            .collect();
 
-        if !is_our_sidecar {
-            return Err(format!(
-                "Port {} is in use by another process (PID {}: {}). \
-                 Close that process and retry.",
-                port,
-                pid,
-                truncate_str(&cmd_line, 120)
-            ));
+        if !app_data_dirs.is_empty()
+            && holders
+                .iter()
+                .all(|(_, h)| *h == sidecar_proc::PortHolder::OurOrphan)
+        {
+            for (pid, _) in &holders {
+                log_line(
+                    app,
+                    "WARNING",
+                    format!("Reclaiming port {} from orphaned engine PID {}", port, pid),
+                );
+                sidecar_proc::terminate_process(*pid, Duration::from_secs(2));
+            }
+            thread::sleep(Duration::from_millis(300));
+            if sidecar_proc::port_is_free(port) {
+                return Ok(port);
+            }
+            busy.push(format!("{} (orphaned engine would not exit)", port));
+            continue;
         }
 
-        println!(
-            "[sidecar] Reclaiming port {} from orphaned sidecar PID {}",
-            port, pid
+        let who: Vec<String> = holders
+            .into_iter()
+            .map(|(pid, h)| match h {
+                sidecar_proc::PortHolder::OurOrphan => format!("PID {}: orphaned engine", pid),
+                sidecar_proc::PortHolder::LiveSibling { owner_pid } => format!(
+                    "PID {}: engine of another running PrivateVoice (PID {})",
+                    pid, owner_pid
+                ),
+                sidecar_proc::PortHolder::Foreign(desc) => desc,
+            })
+            .collect();
+        log_line(
+            app,
+            "WARNING",
+            format!("Port {} is in use ({}); trying the next port", port, who.join("; ")),
         );
-        kill_process_gracefully(*pid);
+        busy.push(format!("{} ({})", port, who.join("; ")));
     }
-
-    // Wait briefly and verify the port is now free.
-    std::thread::sleep(std::time::Duration::from_millis(300));
-
-    TcpListener::bind(("127.0.0.1", port)).map(drop).map_err(|_| {
-        format!(
-            "Port {} is still in use after reclaiming orphaned sidecar. \
-             Close the process manually and retry.",
-            port
-        )
-    })
+    Err(format!(
+        "Could not find a free port for the speech engine. Ports 8765-8770 are all in use: {}. \
+         Close the program using them and retry.",
+        busy.join(" | ")
+    ))
 }
 
-/// Return PIDs listening on the given TCP port.
-#[cfg(not(target_os = "windows"))]
-fn get_pids_on_port(port: u16) -> Vec<u32> {
-    let output = Command::new("lsof")
-        .args(["-ti", &format!(":{}", port)])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output();
-
-    match output {
-        Ok(o) => String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .filter_map(|l| l.trim().parse::<u32>().ok())
-            .collect(),
-        Err(_) => vec![],
-    }
+/// Read one sidecar output stream line by line until EOF.
+///
+/// Bytes, not `lines()`: a non-UTF-8 byte (e.g. cp1252 from a Windows pipe)
+/// made the old reader stop for good. Invalid sequences become U+FFFD and the
+/// reader carries on.
+fn spawn_reader<S: Read + Send + 'static>(
+    app: &tauri::AppHandle,
+    stream: S,
+    is_stderr: bool,
+    generation: u64,
+) {
+    let app = app.clone();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stream);
+        let mut buf = Vec::with_capacity(256);
+        loop {
+            buf.clear();
+            match reader
+                .by_ref()
+                .take(MAX_LOG_LINE_BYTES as u64)
+                .read_until(b'\n', &mut buf)
+            {
+                Ok(0) => break,
+                Ok(_) => {
+                    while matches!(buf.last(), Some(b'\n') | Some(b'\r')) {
+                        buf.pop();
+                    }
+                    let line = String::from_utf8_lossy(&buf);
+                    process_sidecar_line(&app, &line, is_stderr, generation);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    });
 }
 
-#[cfg(target_os = "windows")]
-fn get_pids_on_port(port: u16) -> Vec<u32> {
-    let output = Command::new("netstat")
-        .args(["-ano", "-p", "TCP"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output();
+/// Watch the child and report an unexpected exit (contract C3).
+fn spawn_monitor(app: &tauri::AppHandle, generation: u64) {
+    let app = app.clone();
+    thread::spawn(move || loop {
+        thread::sleep(MONITOR_INTERVAL);
+        let state = app.state::<Mutex<SidecarState>>();
+        let mut guard = lock_state(&state);
+        if guard.generation != generation {
+            return; // stopped or replaced on purpose
+        }
+        let Some(child) = guard.child.as_mut() else {
+            return;
+        };
+        let status = match child.try_wait() {
+            Ok(None) => continue,
+            Ok(Some(status)) => status,
+            Err(e) => {
+                drop(guard);
+                println!("[sidecar] cannot poll the engine process: {}", e);
+                continue;
+            }
+        };
+        let during_startup = !guard.ready;
+        guard.child = None;
+        guard.stdin = None;
+        guard.ready = false;
+        guard.generation += 1;
+        drop(guard);
 
-    let port_str = format!(":{}", port);
-    match output {
-        Ok(o) => String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .filter(|l| l.contains(&port_str) && l.contains("LISTENING"))
-            .filter_map(|l| l.split_whitespace().last()?.parse::<u32>().ok())
-            .collect(),
-        Err(_) => vec![],
-    }
-}
-
-/// Get the full command line of a process by PID.
-#[cfg(not(target_os = "windows"))]
-fn get_process_command(pid: u32) -> String {
-    Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "command="])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default()
-}
-
-#[cfg(target_os = "windows")]
-fn get_process_command(pid: u32) -> String {
-    Command::new("wmic")
-        .args(["process", "where", &format!("ProcessId={}", pid), "get", "CommandLine", "/value"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .find(|l| l.starts_with("CommandLine="))
-                .map(|l| l.trim_start_matches("CommandLine=").trim().to_string())
-                .unwrap_or_default()
-        })
-        .unwrap_or_default()
-}
-
-/// Send SIGTERM, wait up to 2 seconds, then SIGKILL if still alive.
-#[cfg(not(target_os = "windows"))]
-fn kill_process_gracefully(pid: u32) {
-    use std::time::{Duration, Instant};
-
-    // SIGTERM
-    let _ = Command::new("kill")
-        .args(["-15", &pid.to_string()])
-        .output();
-
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
-        // Check if process still exists (kill -0)
-        if Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| !s.success())
-            .unwrap_or(true)
-        {
-            println!("[sidecar] Orphaned PID {} exited after SIGTERM", pid);
+        if app.state::<SidecarControl>().shutting_down.load(Ordering::SeqCst) {
             return;
         }
-    }
-
-    // Still alive — SIGKILL
-    println!(
-        "[sidecar] PID {} did not exit after SIGTERM, sending SIGKILL",
-        pid
-    );
-    let _ = Command::new("kill")
-        .args(["-9", &pid.to_string()])
-        .output();
+        log_line(
+            &app,
+            "ERROR",
+            format!(
+                "The speech engine exited unexpectedly ({}{})",
+                match status.code() {
+                    Some(c) => format!("exit code {}", c),
+                    None => "terminated by a signal".to_string(),
+                },
+                if during_startup { ", during startup" } else { "" }
+            ),
+        );
+        let _ = app.emit(
+            "sidecar-exited",
+            SidecarExitedEvent {
+                code: status.code(),
+                during_startup,
+            },
+        );
+        return;
+    });
 }
 
-#[cfg(target_os = "windows")]
-fn kill_process_gracefully(pid: u32) {
-    let _ = Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/F"])
-        .output();
+/// The sidecar says it is listening. Before telling the UI, check that the
+/// process actually holding the port is our child (contract C2): another local
+/// program could have taken the port between our probe and the server's bind.
+fn on_server_listening(app: &tauri::AppHandle, generation: u64) {
+    let app = app.clone();
+    thread::spawn(move || {
+        let port = app.state::<SidecarControl>().port.load(Ordering::SeqCst);
+        let pid = {
+            let state = app.state::<Mutex<SidecarState>>();
+            let guard = lock_state(&state);
+            if guard.generation != generation || guard.ready {
+                return;
+            }
+            match guard.child.as_ref() {
+                Some(c) => c.id(),
+                None => return,
+            }
+        };
+
+        // The listen line is printed right after bind; allow a moment for the
+        // socket table to show it.
+        let mut verdict = None;
+        for _ in 0..5 {
+            verdict = sidecar_proc::listener_is_ours(port, pid);
+            if verdict != Some(false) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+
+        match verdict {
+            Some(true) => {}
+            None => log_line(
+                &app,
+                "WARNING",
+                format!(
+                    "Could not verify which process listens on port {} (lsof/netstat unavailable)",
+                    port
+                ),
+            ),
+            Some(false) => {
+                let msg = format!(
+                    "Another program is answering on port {}, not PrivateVoice's speech engine. \
+                     The engine was stopped for safety. Close the other program and retry.",
+                    port
+                );
+                log_line(&app, "ERROR", msg.clone());
+                let taken = {
+                    let state = app.state::<Mutex<SidecarState>>();
+                    let mut guard = lock_state(&state);
+                    if guard.generation == generation {
+                        guard.generation += 1;
+                        guard.ready = false;
+                        let stdin = guard.stdin.take();
+                        guard.child.take().map(|c| (c, stdin))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((child, stdin)) = taken {
+                    stop_child(&app, child, stdin);
+                }
+                emit_startup(&app, "error", msg, 0);
+                return;
+            }
+        }
+
+        {
+            let state = app.state::<Mutex<SidecarState>>();
+            let mut guard = lock_state(&state);
+            if guard.generation != generation {
+                return;
+            }
+            guard.ready = true;
+        }
+        emit_startup(&app, "checking-models", "Server ready, checking models...", 20);
+        let _ = app.emit("sidecar-ready", SidecarReadyEvent { port });
+    });
 }
 
-fn truncate_str(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        format!("{}...", &s[..max_len])
-    }
-}
-
-/// Process a stdout line: emit log event, buffer it, and detect startup phases.
-fn process_stdout_line(app: &tauri::AppHandle, line: &str) {
+/// Handle one line of sidecar output: emit it as a log event, buffer it, and
+/// detect startup phases. Uvicorn prints its banner on stderr, so the
+/// listening check runs for both streams; the other phases come from stdout.
+fn process_sidecar_line(app: &tauri::AppHandle, line: &str, is_stderr: bool, generation: u64) {
     let entry = LogEntry {
-        level: classify_log_line(line, false),
+        level: classify_log_line(line, is_stderr),
         message: line.to_string(),
         timestamp: get_timestamp(),
     };
@@ -362,130 +663,67 @@ fn process_stdout_line(app: &tauri::AppHandle, line: &str) {
         if let Ok(mut buf) = buffer.lock() {
             buf.add(entry);
         }
+    }
+
+    // "Uvicorn running on ..." is printed right after the socket is bound
+    // ("Application startup complete" comes before the bind, so it is not a
+    // listening signal).
+    if line.contains("Uvicorn running") {
+        on_server_listening(app, generation);
+        return;
+    }
+    if is_stderr {
+        return;
     }
 
     // Detect startup phases from server output
     if line.contains("Starting TTS server") {
-        let _ = app.emit(
-            "sidecar-startup",
-            StartupEvent {
-                phase: "starting-server".to_string(),
-                message: "TTS server starting...".to_string(),
-                progress: 10,
-            },
-        );
-    } else if line.contains("Uvicorn running") || line.contains("Application startup complete") {
-        let _ = app.emit(
-            "sidecar-startup",
-            StartupEvent {
-                phase: "checking-models".to_string(),
-                message: "Server ready, checking models...".to_string(),
-                progress: 20,
-            },
-        );
+        emit_startup(app, "starting-server", "TTS server starting...", 10);
     } else if line.contains("Downloading") || line.contains("downloading") {
-        let _ = app.emit(
-            "sidecar-startup",
-            StartupEvent {
-                phase: "downloading".to_string(),
-                message: "Downloading model files...".to_string(),
-                progress: 40,
-            },
-        );
+        emit_startup(app, "downloading", "Downloading model files...", 40);
     } else if line.contains("Loading model") || line.contains("loading-model") {
-        let _ = app.emit(
-            "sidecar-startup",
-            StartupEvent {
-                phase: "loading-model".to_string(),
-                message: "Loading model into memory...".to_string(),
-                progress: 70,
-            },
-        );
+        emit_startup(app, "loading-model", "Loading model into memory...", 70);
     } else if line.contains("Model loaded successfully") {
-        let _ = app.emit(
-            "sidecar-startup",
-            StartupEvent {
-                phase: "ready".to_string(),
-                message: "Model loaded and ready".to_string(),
-                progress: 100,
-            },
-        );
+        emit_startup(app, "ready", "Model loaded and ready", 100);
     }
 }
 
-/// Process a stderr line: emit log event, buffer it, and detect startup phases.
-/// Uvicorn and FastAPI print startup messages to stderr, so phase detection
-/// must run here too (not just on stdout).
-fn process_stderr_line(app: &tauri::AppHandle, line: &str) {
-    let entry = LogEntry {
-        level: classify_log_line(line, true),
-        message: line.to_string(),
-        timestamp: get_timestamp(),
-    };
+/// Clears `SidecarControl::starting` when start_tts_server returns, however it
+/// returns.
+struct StartingGuard<'a>(&'a AtomicBool);
 
-    let _ = app.emit("sidecar-log", entry.clone());
-
-    if let Some(buffer) = app.try_state::<Mutex<LogBuffer>>() {
-        if let Ok(mut buf) = buffer.lock() {
-            buf.add(entry);
-        }
-    }
-
-    // Detect startup phases from stderr (uvicorn outputs here)
-    if line.contains("Uvicorn running") || line.contains("Application startup complete") {
-        let _ = app.emit(
-            "sidecar-startup",
-            StartupEvent {
-                phase: "checking-models".to_string(),
-                message: "Server ready, checking models...".to_string(),
-                progress: 20,
-            },
-        );
-    }
-}
-
-/// Set up thread-based stdout/stderr streaming for a std::process::Child.
-fn spawn_std_child_streaming(app: &tauri::AppHandle, child: &mut std::process::Child) {
-    if let Some(stdout) = child.stdout.take() {
-        let app_handle = app.clone();
-        thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                process_stdout_line(&app_handle, &line);
-            }
-        });
-    }
-
-    if let Some(stderr) = child.stderr.take() {
-        let app_handle = app.clone();
-        thread::spawn(move || {
-            let reader = BufReader::new(stderr);
-            for line in reader.lines().map_while(Result::ok) {
-                process_stderr_line(&app_handle, &line);
-            }
-        });
+impl Drop for StartingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
 #[tauri::command]
-async fn start_tts_server(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, Mutex<SidecarState>>,
-    auth_state: tauri::State<'_, TtsServerAuthState>,
-) -> Result<String, String> {
-    let mut state_guard = state.lock().map_err(|e| e.to_string())?;
+async fn start_tts_server(app: tauri::AppHandle) -> Result<String, String> {
+    // Setup and port reclaim block for a long time; keep them off the async
+    // runtime and never under the SidecarState lock.
+    tauri::async_runtime::spawn_blocking(move || start_tts_server_blocking(app))
+        .await
+        .map_err(|e| format!("Speech engine start task failed: {}", e))?
+}
+
+fn start_tts_server_blocking(app: tauri::AppHandle) -> Result<String, String> {
+    let control = app.state::<SidecarControl>();
+    if control.shutting_down.load(Ordering::SeqCst) {
+        return Err("PrivateVoice is shutting down".to_string());
+    }
+    if control.starting.swap(true, Ordering::SeqCst) {
+        return Err("The speech engine is already starting".to_string());
+    }
+    let _starting = StartingGuard(&control.starting);
 
     // Stop only the child process we own.
-    if let Some(ref mut child) = state_guard.child {
-        let _ = child.kill();
-        let _ = child.wait();
+    if let Some((child, stdin)) = take_child(&app) {
+        stop_child(&app, child, stdin);
     }
-    state_guard.child = None;
 
-    // Small delay to let port be released
-    std::thread::sleep(std::time::Duration::from_millis(100));
-
-    ensure_port_available(TTS_SERVER_PORT, &app)?;
+    let port = select_port(&app)?;
+    control.port.store(port, Ordering::SeqCst);
 
     // Keep all Hugging Face artifacts inside app-managed storage.
     let hf_home = env_manager::paths::huggingface_home_dir(&app)?;
@@ -493,19 +731,13 @@ async fn start_tts_server(
     std::fs::create_dir_all(&hf_hub_cache)
         .map_err(|e| format!("Failed to create Hugging Face cache directory: {}", e))?;
 
-    // Emit startup event
-    let _ = app.emit(
-        "sidecar-startup",
-        StartupEvent {
-            phase: "initializing".to_string(),
-            message: "Starting Python environment...".to_string(),
-            progress: 0,
-        },
-    );
+    emit_startup(&app, "initializing", "Starting Python environment...", 0);
+
+    let access_token = app.state::<TtsServerAuthState>().access_token.clone();
 
     // Development mode: run Python directly from local venv (all platforms)
     #[cfg(debug_assertions)]
-    {
+    let mut cmd = {
         let python_dir = app
             .path()
             .resource_dir()
@@ -539,28 +771,16 @@ async fn start_tts_server(
             system_python.to_string()
         };
 
-        let mut child = Command::new(&python_cmd)
-            .args(["-u", "-m", "tts_server.main"]) // -u for unbuffered output
+        let mut cmd = Command::new(&python_cmd);
+        cmd.args(["-u", "-m", "tts_server.main"]) // -u for unbuffered output
             .current_dir(&python_dir)
-            .env("PYTHONUNBUFFERED", "1")
-            .env("TTS_SERVER_DEV", "true")
-            .env("TTS_SERVER_PORT", TTS_SERVER_PORT.to_string())
-            .env("TTS_ACCESS_TOKEN", &auth_state.access_token)
-            .env("HF_HOME", &hf_home)
-            .env("HF_HUB_CACHE", &hf_hub_cache)
-            .env("TRANSFORMERS_CACHE", &hf_hub_cache)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("Failed to spawn Python server: {}", e))?;
-
-        spawn_std_child_streaming(&app, &mut child);
-        state_guard.child = Some(child);
-    }
+            .env("TTS_SERVER_DEV", "true");
+        cmd
+    };
 
     // Release mode: unified deferred dependency installer for ALL platforms
     #[cfg(not(debug_assertions))]
-    {
+    let mut cmd = {
         // Step 1: Validate or set up the Python environment
         let _ = app.emit(
             "sidecar-startup",
@@ -596,20 +816,11 @@ async fn start_tts_server(
         let mut cmd = Command::new(&venv_python);
         cmd.args(["-u", "-m", "tts_server.main"])
             .current_dir(&env_dir)
-            .env("PYTHONUNBUFFERED", "1")
-            .env("TTS_SERVER_PORT", TTS_SERVER_PORT.to_string())
-            .env("TTS_ACCESS_TOKEN", &auth_state.access_token)
-            .env("HF_HOME", &hf_home)
-            .env("HF_HUB_CACHE", &hf_hub_cache)
-            .env("TRANSFORMERS_CACHE", &hf_hub_cache)
-            .env("PYTHONPATH", env_dir.to_string_lossy().to_string())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .env("PYTHONPATH", env_dir.to_string_lossy().to_string());
 
         // Remove AppImage-injected env vars that break Python/uv on Linux.
         #[cfg(target_os = "linux")]
         {
-            cmd.env_remove("PYTHONHOME");
             cmd.env_remove("PYTHONDONTWRITEBYTECODE");
             if std::env::var_os("APPIMAGE").is_some()
                 || std::env::var_os("APPDIR").is_some()
@@ -618,55 +829,114 @@ async fn start_tts_server(
                 cmd.env_remove("GI_TYPELIB_PATH");
             }
         }
+        cmd
+    };
 
-        // Suppress console window on Windows
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to spawn TTS server: {}", e))?;
-
-        spawn_std_child_streaming(&app, &mut child);
-        state_guard.child = Some(child);
+    // Setup can take minutes; the user may have quit meanwhile.
+    if control.shutting_down.load(Ordering::SeqCst) {
+        return Err("PrivateVoice is shutting down".to_string());
     }
 
-    // Emit starting event
-    let _ = app.emit(
-        "sidecar-startup",
-        StartupEvent {
-            phase: "starting-server".to_string(),
-            message: "Python server spawned, waiting for startup...".to_string(),
-            progress: 5,
-        },
+    apply_sidecar_env(&mut cmd, port, &access_token, &hf_home, &hf_hub_cache);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    // Suppress console window on Windows
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(sidecar_proc::CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn TTS server: {}", e))?;
+
+    // Windows has no parent-death signal: tie the sidecar to this process so
+    // a crash or force-kill of PrivateVoice takes it down too.
+    #[cfg(target_os = "windows")]
+    if let Err(e) = sidecar_proc::bind_child_to_app_lifetime(&child) {
+        log_line(&app, "WARNING", format!("Could not tie the engine to the app's lifetime: {}", e));
+    }
+
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let generation = {
+        let state = app.state::<Mutex<SidecarState>>();
+        let mut guard = lock_state(&state);
+        guard.generation += 1;
+        guard.ready = false;
+        guard.child = Some(child);
+        guard.stdin = stdin;
+        guard.generation
+    };
+
+    // A quit that raced the spawn: the exit handler may already have run.
+    if control.shutting_down.load(Ordering::SeqCst) {
+        if let Some((child, stdin)) = take_child(&app) {
+            stop_child(&app, child, stdin);
+        }
+        return Err("PrivateVoice is shutting down".to_string());
+    }
+
+    if let Some(out) = stdout {
+        spawn_reader(&app, out, false, generation);
+    }
+    if let Some(err) = stderr {
+        spawn_reader(&app, err, true, generation);
+    }
+    spawn_monitor(&app, generation);
+
+    emit_startup(
+        &app,
+        "starting-server",
+        "Python server spawned, waiting for startup...",
+        5,
     );
 
     Ok("Server started".to_string())
 }
 
 #[tauri::command]
-async fn stop_tts_server(state: tauri::State<'_, Mutex<SidecarState>>) -> Result<String, String> {
-    let mut state = state.lock().map_err(|e| e.to_string())?;
-
-    if let Some(ref mut child) = state.child {
-        child
-            .kill()
-            .map_err(|e| format!("Failed to kill server: {}", e))?;
-        state.child = None;
-        Ok("Server stopped".to_string())
-    } else {
-        Ok("Server not running".to_string())
+async fn stop_tts_server(app: tauri::AppHandle) -> Result<String, String> {
+    match take_child(&app) {
+        Some((child, stdin)) => {
+            let app2 = app.clone();
+            tauri::async_runtime::spawn_blocking(move || stop_child(&app2, child, stdin))
+                .await
+                .map_err(|e| format!("Failed to stop server: {}", e))?;
+            Ok("Server stopped".to_string())
+        }
+        None => Ok("Server not running".to_string()),
     }
 }
 
 #[tauri::command]
 fn get_server_status(state: tauri::State<'_, Mutex<SidecarState>>) -> Result<bool, String> {
-    let state = state.lock().map_err(|e| e.to_string())?;
-    Ok(state.child.is_some())
+    let mut guard = lock_state(&state);
+    let running = match guard.child.as_mut() {
+        Some(child) => matches!(child.try_wait(), Ok(None)),
+        None => false,
+    };
+    Ok(running)
+}
+
+/// The port the sidecar listens on (contract C2). 8765 until a server has
+/// been started on another port.
+#[tauri::command]
+fn get_tts_port(control: tauri::State<'_, SidecarControl>) -> u16 {
+    control.port.load(Ordering::SeqCst)
+}
+
+/// True once the sidecar's listener has been verified to be our own child
+/// (the `sidecar-ready` event has been emitted for the current process).
+#[tauri::command]
+fn is_tts_server_verified(state: tauri::State<'_, Mutex<SidecarState>>) -> bool {
+    let guard = lock_state(&state);
+    guard.child.is_some() && guard.ready
 }
 
 #[tauri::command]
@@ -711,8 +981,9 @@ async fn repair_environment(
     Ok("Environment marked for repair. Restart the app to re-run setup.".to_string())
 }
 
-/// Reset cached WebView2 mic/camera permissions (Windows only).
-/// Called from the UI when the user is stuck with a denied microphone.
+/// Reset a cached WebView2 microphone decision (Windows only).
+/// Called from the UI when the user is stuck with a denied microphone. Only
+/// the microphone entry is touched; camera decisions are left as they are.
 /// Returns true if something was cleared and a restart is needed.
 #[tauri::command]
 fn reset_mic_permissions() -> Result<bool, String> {
@@ -742,9 +1013,8 @@ fn reset_mic_permissions() -> Result<bool, String> {
         if let Some(profile) = prefs.get_mut("profile") {
             if let Some(content_settings) = profile.get_mut("content_settings") {
                 if let Some(exceptions) = content_settings.get_mut("exceptions") {
-                    for key in &["media_stream_mic", "media_stream_camera"] {
-                        if exceptions.get(*key).is_some() {
-                            exceptions.as_object_mut().map(|obj| obj.remove(*key));
+                    if let Some(obj) = exceptions.as_object_mut() {
+                        if obj.remove("media_stream_mic").is_some() {
                             modified = true;
                         }
                     }
@@ -779,73 +1049,14 @@ fn detect_gpu() -> Result<String, String> {
     .map_err(|e| e.to_string())
 }
 
-/// Clear cached microphone/camera permission denials from the WebView2 Preferences file.
+
+/// Auto-grant microphone access in WebView2 on Windows.
 ///
-/// Must run BEFORE WebView2 initializes (before `tauri::Builder::run()`). If a user
-/// previously denied mic/camera access, WebView2 caches the denial and never fires the
-/// `PermissionRequested` event again, so our auto-grant handler can't help. This clears
-/// those cached denials so the event fires again on next request.
-#[cfg(target_os = "windows")]
-fn clear_cached_webview2_denials() {
-    use std::path::PathBuf;
-
-    let local_app_data = match std::env::var("LOCALAPPDATA") {
-        Ok(val) => PathBuf::from(val),
-        Err(_) => return,
-    };
-
-    let prefs_path = local_app_data
-        .join("com.privatevoice.desktop")
-        .join("EBWebView")
-        .join("Default")
-        .join("Preferences");
-
-    if !prefs_path.exists() {
-        return;
-    }
-
-    let contents = match std::fs::read_to_string(&prefs_path) {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-
-    let mut prefs: serde_json::Value = match serde_json::from_str(&contents) {
-        Ok(v) => v,
-        Err(_) => return,
-    };
-
-    // WebView2 stores permission states under:
-    // profile.content_settings.exceptions.media_stream_mic
-    // profile.content_settings.exceptions.media_stream_camera
-    let mut modified = false;
-    if let Some(profile) = prefs.get_mut("profile") {
-        if let Some(content_settings) = profile.get_mut("content_settings") {
-            if let Some(exceptions) = content_settings.get_mut("exceptions") {
-                for key in &["media_stream_mic", "media_stream_camera"] {
-                    if exceptions.get(*key).is_some() {
-                        exceptions.as_object_mut().map(|obj| obj.remove(*key));
-                        modified = true;
-                        println!("WebView2: cleared cached {} permission denial", key);
-                    }
-                }
-            }
-        }
-    }
-
-    if modified {
-        if let Ok(json_str) = serde_json::to_string(&prefs) {
-            let _ = std::fs::write(&prefs_path, json_str);
-            println!("WebView2: wrote cleaned Preferences file");
-        }
-    }
-}
-
-/// Auto-grant microphone and camera permissions in WebView2 on Windows.
-///
-/// Desktop apps should not require a second browser-level permission prompt after the user
-/// has already chosen to install the application. This registers a `PermissionRequested`
-/// handler that auto-grants microphone and camera access while leaving all other permissions
-/// at their default behavior.
+/// Desktop apps should not require a second browser-level permission prompt
+/// after the user installed the app; voice cloning records with
+/// `getUserMedia({ audio: true })`. Only the microphone is granted. The app
+/// never uses the camera, so camera requests (and every other permission) keep
+/// WebView2's default behaviour.
 #[cfg(target_os = "windows")]
 fn setup_webview2_permissions(window: &tauri::WebviewWindow) {
     let _ = window.with_webview(|webview| {
@@ -853,7 +1064,13 @@ fn setup_webview2_permissions(window: &tauri::WebviewWindow) {
             use webview2_com::Microsoft::Web::WebView2::Win32::*;
             use webview2_com::PermissionRequestedEventHandler;
 
-            let core = webview.controller().CoreWebView2().unwrap();
+            let core = match webview.controller().CoreWebView2() {
+                Ok(core) => core,
+                Err(e) => {
+                    println!("WebView2: no core webview for permission handler: {:?}", e);
+                    return;
+                }
+            };
 
             let mut token: i64 = 0;
             let _ = core.add_PermissionRequested(
@@ -862,16 +1079,11 @@ fn setup_webview2_permissions(window: &tauri::WebviewWindow) {
                         let mut kind = COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
                         let _ = args.PermissionKind(&mut kind);
 
-                        match kind {
-                            COREWEBVIEW2_PERMISSION_KIND_MICROPHONE
-                            | COREWEBVIEW2_PERMISSION_KIND_CAMERA => {
-                                let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
-                                println!("WebView2: auto-granted {:?} permission", kind);
-                            }
-                            _ => {
-                                // Default behavior for other permissions
-                            }
+                        if kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE {
+                            let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+                            println!("WebView2: auto-granted microphone permission");
                         }
+                        // Everything else, camera included: default behaviour.
                     }
                     Ok(())
                 })),
@@ -881,15 +1093,19 @@ fn setup_webview2_permissions(window: &tauri::WebviewWindow) {
     });
 }
 
-/// Configure Linux WebKit mic/camera behavior for Tauri.
+/// Configure Linux WebKit microphone behavior for Tauri.
 ///
 /// WebKitGTK requires media stream support to be enabled, and user-media requests
-/// come through the `permission-request` signal.
+/// come through the `permission-request` signal. Only audio-only requests are
+/// approved; anything that asks for a video device is left to the default
+/// (denied) handling.
 #[cfg(target_os = "linux")]
 fn setup_webkit_permissions(window: &tauri::WebviewWindow) {
     let _ = window.with_webview(|webview| {
         use webkit2gtk::glib::object::Cast;
-        use webkit2gtk::{PermissionRequestExt, SettingsExt, WebViewExt};
+        use webkit2gtk::{
+            PermissionRequestExt, SettingsExt, UserMediaPermissionRequestExt, WebViewExt,
+        };
 
         let inner = webview.inner();
 
@@ -898,42 +1114,55 @@ fn setup_webkit_permissions(window: &tauri::WebviewWindow) {
         }
 
         inner.connect_permission_request(|_, request| {
-            if request
-                .dynamic_cast_ref::<webkit2gtk::UserMediaPermissionRequest>()
-                .is_some()
+            if let Some(media) =
+                request.dynamic_cast_ref::<webkit2gtk::UserMediaPermissionRequest>()
             {
-                request.allow();
-                println!("WebKitGTK: auto-granted user media permission");
-                true
-            } else {
-                false
+                if media.is_for_audio_device() && !media.is_for_video_device() {
+                    request.allow();
+                    println!("WebKitGTK: auto-granted microphone permission");
+                    return true;
+                }
             }
+            false
         });
     });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Clear any cached WebView2 permission denials BEFORE the webview initializes.
-    // This must run before tauri::Builder so the Preferences file isn't locked.
-    #[cfg(target_os = "windows")]
-    clear_cached_webview2_denials();
-
     let access_token = generate_access_token();
 
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default()
+        // Must be registered first. A second launch hands its arguments to the
+        // running instance and exits, instead of starting a second engine (and
+        // reclaiming the first instance's port out from under it).
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init());
 
-    // Add MCP bridge plugin for AI-driven testing (feature-gated)
-    #[cfg(feature = "mcp-bridge")]
+    // MCP bridge for AI-driven testing: debug builds only (a release build with
+    // the feature fails to compile, see the top of this file), loopback only.
+    // It still has no authentication, so never use such a build day to day.
+    #[cfg(all(feature = "mcp-bridge", debug_assertions))]
     {
-        builder = builder.plugin(tauri_plugin_mcp_bridge::init());
+        eprintln!(
+            "WARNING: mcp-bridge enabled. An unauthenticated WebSocket on 127.0.0.1:9223 \
+             can run JavaScript in this app. Test builds only."
+        );
+        builder = builder.plugin(tauri_plugin_mcp_bridge::init_with_config(
+            tauri_plugin_mcp_bridge::Config::localhost_only(),
+        ));
     }
 
-    builder
+    let app = builder
         .setup(|app| {
             if let Some(window) = app.get_webview_window("main") {
                 // Set window icon explicitly so the taskbar always shows the correct icon
@@ -942,23 +1171,35 @@ pub fn run() {
                     .expect("failed to load app icon");
                 let _ = window.set_icon(icon);
 
-                // Auto-grant microphone/camera permissions on Windows
+                // Auto-grant microphone permission on Windows
                 #[cfg(target_os = "windows")]
                 setup_webview2_permissions(&window);
 
-                // Enable and auto-approve user-media permissions on Linux WebKitGTK.
+                // Enable and auto-approve microphone requests on Linux WebKitGTK.
                 #[cfg(target_os = "linux")]
                 setup_webkit_permissions(&window);
             }
             Ok(())
         })
-        .manage(Mutex::new(SidecarState { child: None }))
+        .manage(Mutex::new(SidecarState {
+            child: None,
+            stdin: None,
+            generation: 0,
+            ready: false,
+        }))
+        .manage(SidecarControl {
+            starting: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            port: AtomicU16::new(sidecar_proc::DEFAULT_PORT),
+        })
         .manage(Mutex::new(LogBuffer::new()))
         .manage(TtsServerAuthState { access_token })
         .invoke_handler(tauri::generate_handler![
             start_tts_server,
             stop_tts_server,
             get_server_status,
+            get_tts_port,
+            is_tts_server_verified,
             get_tts_access_token,
             get_sidecar_logs,
             get_environment_status,
@@ -968,24 +1209,32 @@ pub fn run() {
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {
-                // Stop the server when the window is closed
-                if let Some(state) = window.try_state::<Mutex<SidecarState>>() {
-                    if let Ok(mut state) = state.lock() {
-                        if let Some(ref mut child) = state.child {
-                            let _ = child.kill();
-                        }
-                        state.child = None;
-                    }
-                }
+                // Stop the server when the window is closed. Never blocks on
+                // first-run setup: setup does not hold the state lock, and the
+                // uv/python processes it started are killed here too.
+                shutdown_sidecar(window.app_handle());
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| match event {
+        // Cmd+Q, the app menu's Quit, Dock Quit, logout and closing the last
+        // window all end here; CloseRequested alone missed the macOS quit
+        // paths and left the engine running with its model in memory.
+        tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
+            shutdown_sidecar(app_handle);
+        }
+        _ => {}
+    });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::classify_log_line;
+    use super::{apply_sidecar_env, classify_log_line, sidecar_env, SIDECAR_ENV_REMOVE};
+    use std::collections::HashMap;
+    use std::ffi::OsStr;
+    use std::path::Path;
 
     #[test]
     fn stderr_warnings_are_not_errors() {
@@ -1067,5 +1316,71 @@ mod tests {
         assert_eq!(classify_log_line("émoji ERROR here", true), "ERROR");
         assert_eq!(classify_log_line("🎉 INFO 🎉", false), "INFO");
         assert_eq!(classify_log_line("", true), "WARNING");
+    }
+
+    /// Contract C1: what both sidecar spawns must set and remove.
+    #[test]
+    fn sidecar_env_meets_contract_c1() {
+        let env: HashMap<&str, String> = sidecar_env(
+            8767,
+            "tok",
+            Path::new("/data/hf"),
+            Path::new("/data/hf/hub"),
+        )
+        .into_iter()
+        .collect();
+        for (k, v) in [
+            ("ORT_DISABLE_TELEMETRY", "1"),
+            ("HF_HUB_DISABLE_TELEMETRY", "1"),
+            ("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1"),
+            ("DO_NOT_TRACK", "1"),
+            ("DISABLE_SAFETENSORS_CONVERSION", "true"),
+            ("TTS_HOST", "127.0.0.1"),
+            ("PYTHONUNBUFFERED", "1"),
+            ("TTS_ACCESS_TOKEN", "tok"),
+            ("TTS_SERVER_PORT", "8767"),
+            ("HF_HOME", "/data/hf"),
+            ("HF_HUB_CACHE", "/data/hf/hub"),
+            ("TRANSFORMERS_CACHE", "/data/hf/hub"),
+        ] {
+            assert_eq!(env.get(k).map(String::as_str), Some(v), "{}", k);
+        }
+        for k in ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_ENDPOINT", "PYTHONHOME"] {
+            assert!(SIDECAR_ENV_REMOVE.contains(&k), "{} must be removed", k);
+            assert!(!env.contains_key(k), "{} must not be set", k);
+        }
+    }
+
+    #[test]
+    fn apply_sidecar_env_removes_inherited_credentials() {
+        let mut cmd = std::process::Command::new("python");
+        cmd.env("HF_TOKEN", "hf_secret");
+        apply_sidecar_env(&mut cmd, 8765, "tok", Path::new("/h"), Path::new("/h/hub"));
+        let envs: HashMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
+        // A later env() would re-add it; env_remove after it must win.
+        assert_eq!(envs.get(OsStr::new("HF_TOKEN")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("HUGGING_FACE_HUB_TOKEN")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("HF_ENDPOINT")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("PYTHONHOME")), Some(&None));
+        assert_eq!(
+            envs.get(OsStr::new("ORT_DISABLE_TELEMETRY")),
+            Some(&Some(OsStr::new("1")))
+        );
+    }
+
+    #[test]
+    fn sidecar_env_is_applied_to_a_real_child() {
+        // End to end through the OS: the child really sees the values.
+        if cfg!(windows) {
+            return;
+        }
+        let mut cmd = std::process::Command::new("/usr/bin/env");
+        std::env::set_var("HUGGING_FACE_HUB_TOKEN", "hf_inherited");
+        apply_sidecar_env(&mut cmd, 8765, "tok", Path::new("/h"), Path::new("/h/hub"));
+        let out = cmd.output().expect("run env");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.lines().any(|l| l == "ORT_DISABLE_TELEMETRY=1"));
+        assert!(text.lines().any(|l| l == "TTS_HOST=127.0.0.1"));
+        assert!(!text.contains("HUGGING_FACE_HUB_TOKEN"));
     }
 }
