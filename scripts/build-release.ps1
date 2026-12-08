@@ -50,7 +50,7 @@ Write-Host ""
 Write-Host "=== Step 3/4: Installing Frontend Dependencies ==="
 Write-Host ""
 Set-Location $ProjectRoot
-pnpm install
+pnpm install --frozen-lockfile
 Write-Host ""
 
 # -------------------------------------------------------

@@ -43,7 +43,7 @@ RESOURCES_DIR="src-tauri/resources"
 # Step 3: Install frontend dependencies
 echo "=== Step 3/4: Installing Frontend Dependencies ==="
 echo ""
-pnpm install
+pnpm install --frozen-lockfile
 echo ""
 
 # Step 4: Build Tauri app

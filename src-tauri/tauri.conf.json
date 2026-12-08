@@ -47,6 +47,9 @@
         "installMode": "currentUser",
         "installerHooks": "./windows/hooks.nsh"
       }
+    },
+    "macOS": {
+      "minimumSystemVersion": "14.0"
     }
   }
 }
