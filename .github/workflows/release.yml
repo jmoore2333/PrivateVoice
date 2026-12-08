@@ -222,7 +222,7 @@ jobs:
       # Build only. No tagName or releaseId is passed, so tauri-action does not
       # touch GitHub releases and this job needs no write token. The release job
       # publishes the files this step reports.
-      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2 (action-v0.6.2)
+      - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v0.6.2 (action-v0.6.2)
         id: tauri
         with:
           args: ${{ matrix.args }}
